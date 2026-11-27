@@ -1,0 +1,37 @@
+{
+  "name": "@browser-remote/cli",
+  "version": "0.1.0",
+  "description": "BrowserRemote CLI (`brem`), stdio MCP server, and diagnostics",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aleclc/browser-remote.git",
+    "directory": "packages/cli"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "brem": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsup src/index.ts src/bin.ts --format esm --dts --clean",
+    "compile:bun": "bun build src/bin.ts --compile --outfile dist/brem",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@browser-remote/hub": "workspace:*",
+    "@browser-remote/protocol": "workspace:*",
+    "ws": "^8.18.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.13"
+  }
+}

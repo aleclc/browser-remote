@@ -1,0 +1,26 @@
+{
+  "name": "@browser-remote/extension",
+  "version": "0.1.0",
+  "description": "Chrome / Chromium MV3 extension with L1 fast DOM engine and on-demand L2 CDP engine",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aleclc/browser-remote.git",
+    "directory": "packages/extension"
+  },
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wxt -b chrome",
+    "build": "wxt build -b chrome",
+    "zip": "wxt zip -b chrome",
+    "typecheck": "wxt prepare && tsc --noEmit"
+  },
+  "dependencies": {
+    "@browser-remote/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.287",
+    "wxt": "^0.19.29"
+  }
+}

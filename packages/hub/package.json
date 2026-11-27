@@ -1,0 +1,39 @@
+{
+  "name": "@browser-remote/hub",
+  "version": "0.1.0",
+  "description": "Singleton local Hub daemon with extension WebSocket gateway, Unix Socket IPC, HTTP/WS RPC, and per-tab locks",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aleclc/browser-remote.git",
+    "directory": "packages/hub"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "brem-hub": "./dist/daemon.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./daemon": {
+      "types": "./dist/daemon.d.ts",
+      "default": "./dist/daemon.js"
+    }
+  },
+  "scripts": {
+    "build": "tsup src/index.ts src/daemon.ts --format esm --dts --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@browser-remote/protocol": "workspace:*",
+    "ws": "^8.18.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.13"
+  }
+}
