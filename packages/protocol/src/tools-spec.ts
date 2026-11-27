@@ -243,13 +243,14 @@ export const TOOLS_SPEC: readonly ToolSpecDefinition[] = [
         files: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Local file paths to upload when kind="upload".',
+          description:
+            'Local file paths to upload when kind="upload" (with engine="auto", prefers L2 CDP DOM.setFileInputFiles when enabled and falls back to L1 DataTransfer).',
         },
         engine: {
           type: 'string',
           enum: ['auto', 'l1', 'l2'],
           description:
-            'Execution engine: "l1" (default fast Chrome DOM engine, no debugger banner) or "l2" (on-demand Chrome CDP for strict isTrusted controls).',
+            'Execution engine: "auto" (default: fast L1 DOM engine for standard actions, automatically preferring on-demand L2 CDP for kind="upload" when L2 CDP is enabled with L1 fallback), "l1" (strict L1 DOM engine, no debugger banner), or "l2" (require on-demand Chrome CDP for strict isTrusted controls).',
         },
         diff: {
           type: 'boolean',

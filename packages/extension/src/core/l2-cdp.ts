@@ -33,6 +33,12 @@ function toCdpModifiers(modifiers?: KeyModifier[]): number {
   return mask;
 }
 
+const cdpAttachErrors = new WeakSet<Error>();
+
+export function isCdpAttachError(err: unknown): boolean {
+  return err instanceof Error && cdpAttachErrors.has(err);
+}
+
 interface AttachedSession {
   tabId: number;
   idleTimer: ReturnType<typeof setTimeout>;
@@ -42,7 +48,8 @@ interface AttachedSession {
  * On-Demand Chromium L2 CDP Engine (`"debugger"` permission + runtime panel toggle).
  *
  * - Never attaches during normal L1 operations (no permanent yellow Chrome debugger bar!).
- * - Attaches on-demand when `engine === 'l2'`, background non-active tab screenshot, or `fullPage` screenshot.
+ * - Attaches on-demand when `engine === 'l2'`, `upload` with `engine === 'auto'`, strict-CSP `eval` fallback,
+ *   background non-active tab screenshot, or `fullPage` screenshot.
  * - Automatically detaches after 15s idle, when L2 CDP is toggled off in the panel, or immediately on Kill Switch!
  */
 export class ChromiumL2Engine {
@@ -112,7 +119,20 @@ export class ChromiumL2Engine {
     const tabSeqAtStart = this.tabDetachSeq.get(tabId) ?? 0;
 
     const runAttach = async (): Promise<void> => {
-      await chromeApi.debugger.attach({ tabId }, '1.3');
+      try {
+        await chromeApi.debugger.attach({ tabId }, '1.3');
+      } catch (attachErr) {
+        const err =
+          attachErr instanceof Error
+            ? attachErr
+            : new Error(
+                typeof (attachErr as { message?: unknown })?.message === 'string'
+                  ? (attachErr as { message: string }).message
+                  : String(attachErr),
+              );
+        cdpAttachErrors.add(err);
+        throw err;
+      }
       if (
         this.detachEpoch !== epochAtStart ||
         (this.tabDetachSeq.get(tabId) ?? 0) !== tabSeqAtStart ||
@@ -416,11 +436,14 @@ export class ChromiumL2Engine {
           nodeId: docNode.root.nodeId,
           selector,
         });
-        if (!queried.nodeId) {
+        const targetNode: { nodeId?: number; backendNodeId?: number } | null = queried.nodeId
+          ? { nodeId: queried.nodeId }
+          : await this.findPiercedUploadNode(tabId, selector);
+        if (!targetNode) {
           throw new Error(`Could not locate file input via CDP selector "${selector}".`);
         }
         await this.sendCdp(tabId, 'DOM.setFileInputFiles', {
-          nodeId: queried.nodeId,
+          ...targetNode,
           files: args.files,
         });
         return;
@@ -429,6 +452,67 @@ export class ChromiumL2Engine {
       default:
         throw new Error(`Action kind "${args.kind}" uses L1 engine; L2 override not needed.`);
     }
+  }
+
+  private async findPiercedUploadNode(
+    tabId: number,
+    selector: string,
+  ): Promise<{ nodeId?: number; backendNodeId?: number } | null> {
+    interface CdpDomNode {
+      nodeId?: number;
+      backendNodeId?: number;
+      nodeName?: string;
+      attributes?: string[];
+      children?: CdpDomNode[];
+      shadowRoots?: CdpDomNode[];
+      contentDocument?: CdpDomNode;
+    }
+
+    const fullDoc = await this.sendCdp<{ root?: CdpDomNode }>(tabId, 'DOM.getDocument', {
+      depth: -1,
+      pierce: true,
+    });
+    if (!fullDoc.root) return null;
+
+    const attrMatch = /^\[data-brem-l2-id="([^"]+)"\]$/.exec(selector);
+    const getAttr = (node: CdpDomNode, name: string): string | undefined => {
+      const attrs = node.attributes;
+      if (!attrs) return undefined;
+      for (let i = 0; i + 1 < attrs.length; i += 2) {
+        if (attrs[i]?.toLowerCase() === name) return attrs[i + 1];
+      }
+      return undefined;
+    };
+
+    const stack: CdpDomNode[] = [fullDoc.root];
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      const matched = attrMatch
+        ? getAttr(node, 'data-brem-l2-id') === attrMatch[1]
+        : selector === 'input[type="file"]' &&
+          node.nodeName?.toUpperCase() === 'INPUT' &&
+          getAttr(node, 'type')?.toLowerCase() === 'file';
+      if (matched) {
+        if (node.nodeId && node.nodeId > 0) {
+          return { nodeId: node.nodeId };
+        }
+        if (node.backendNodeId && node.backendNodeId > 0) {
+          return { backendNodeId: node.backendNodeId };
+        }
+      }
+      if (node.contentDocument) stack.push(node.contentDocument);
+      if (node.shadowRoots) {
+        for (let i = node.shadowRoots.length - 1; i >= 0; i--) {
+          stack.push(node.shadowRoots[i]!);
+        }
+      }
+      if (node.children) {
+        for (let i = node.children.length - 1; i >= 0; i--) {
+          stack.push(node.children[i]!);
+        }
+      }
+    }
+    return null;
   }
 
   private async runCdpEvaluate(

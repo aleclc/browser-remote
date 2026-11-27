@@ -1,6 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, relative } from 'node:path';
 import {
@@ -8,6 +18,7 @@ import {
   loadLocalFilesForUpload,
   validateUploadFilePath,
 } from '@browser-remote/hub';
+import { readFdBounded } from '../packages/hub/src/file-loader.js';
 
 function expectBlocked(fn: () => unknown, pattern?: RegExp): void {
   let caught: unknown;
@@ -472,5 +483,132 @@ describe('Upload File Loader Security Hardening', () => {
     process.env.BROWSER_REMOTE_UPLOAD_ALLOWED_ROOTS = [allowedDir, join(workDir, 'extra')].join(delimiter);
     expect(loadLocalFilesForUpload([insideOk]).resolvedPaths).toEqual([realpathSync(insideOk)]);
     expectBlocked(() => loadLocalFilesForUpload([outsideOk]), /outside configured allowed/i);
+  });
+
+  it('supports allowSkipInlineOnLimit for L2-preferred auto uploads (all-or-nothing inline hydration while preserving all security checks)', () => {
+    const smallVideo = join(workDir, 'clip.mp4');
+    const mediumVideo = join(workDir, 'clip2.mp4');
+    const largeVideo = join(workDir, 'full-movie.mp4');
+    const dotEnv = join(workDir, '.env');
+    const symToDot = join(workDir, 'safe-looking.mp4');
+
+    writeFileSync(smallVideo, '12345678'); // 8 bytes
+    writeFileSync(mediumVideo, '1234567890'); // 10 bytes
+    writeFileSync(largeVideo, '0123456789abcdef0123456789abcdef'); // 32 bytes
+    writeFileSync(dotEnv, 'SECRET=1');
+    symlinkSync(dotEnv, symToDot);
+
+    // 1. Within both per-file and total budgets -> hydrates full inline payload (with video/mp4 MIME)
+    const smallRes = loadLocalFilesForUpload([smallVideo], {
+      allowSkipInlineOnLimit: true,
+      maxInlineBytesPerFile: 16,
+      maxTotalInlineBytes: 16,
+    });
+    expect(smallRes.resolvedPaths).toEqual([realpathSync(smallVideo)]);
+    expect(smallRes.uploadedFiles).toHaveLength(1);
+    expect(smallRes.uploadedFiles[0]).toMatchObject({
+      name: 'clip.mp4',
+      mimeType: 'video/mp4',
+      size: 8,
+    });
+
+    // 2. Single file exceeding per-file cap -> skips inline bytes cleanly without throwing
+    const largeRes = loadLocalFilesForUpload([largeVideo], {
+      allowSkipInlineOnLimit: true,
+      maxInlineBytesPerFile: 16,
+      maxTotalInlineBytes: 64,
+    });
+    expect(largeRes.resolvedPaths).toEqual([realpathSync(largeVideo)]);
+    expect(largeRes.uploadedFiles).toEqual([]);
+
+    // 3. Mixed [small, large] -> all-or-nothing! Must NOT return partial uploadedFiles (prevents silent file drop on L1 fallback)
+    const mixedRes = loadLocalFilesForUpload([smallVideo, largeVideo], {
+      allowSkipInlineOnLimit: true,
+      maxInlineBytesPerFile: 16,
+      maxTotalInlineBytes: 64,
+    });
+    expect(mixedRes.resolvedPaths).toEqual([realpathSync(smallVideo), realpathSync(largeVideo)]);
+    expect(mixedRes.uploadedFiles).toEqual([]);
+
+    // 4. Combined batch exceeding maxTotalInlineBytes (each <= per-file cap) -> skips inline bytes cleanly instead of throwing
+    const combinedRes = loadLocalFilesForUpload([smallVideo, mediumVideo], {
+      allowSkipInlineOnLimit: true,
+      maxInlineBytesPerFile: 16,
+      maxTotalInlineBytes: 15,
+    });
+    expect(combinedRes.resolvedPaths).toEqual([realpathSync(smallVideo), realpathSync(mediumVideo)]);
+    expect(combinedRes.uploadedFiles).toEqual([]);
+
+    // 5. Security checks STILL run unconditionally even when allowSkipInlineOnLimit is true
+    expectBlocked(
+      () =>
+        loadLocalFilesForUpload([largeVideo, dotEnv], {
+          allowSkipInlineOnLimit: true,
+          maxInlineBytesPerFile: 16,
+        }),
+      /hidden dot-prefixed/i,
+    );
+    expectBlocked(
+      () =>
+        loadLocalFilesForUpload([symToDot], {
+          allowSkipInlineOnLimit: true,
+          maxInlineBytesPerFile: 1,
+        }),
+      /hidden dot-prefixed/i,
+    );
+    expect(() =>
+      loadLocalFilesForUpload([workDir], {
+        allowSkipInlineOnLimit: true,
+        maxInlineBytesPerFile: 1,
+      }),
+    ).toThrow(/not a regular file/i);
+
+    // 6. Strict mode (allowSkipInlineOnLimit: false) on mixed [small, large] is ALSO all-or-nothing
+    //    (does not waste memory hydrating smallFile or return partial uploadedFiles)
+    const strictMixedRes = loadLocalFilesForUpload([smallVideo, largeVideo], {
+      allowSkipInlineOnLimit: false,
+      maxInlineBytesPerFile: 16,
+      maxTotalInlineBytes: 64,
+    });
+    expect(strictMixedRes.resolvedPaths).toEqual([
+      realpathSync(smallVideo),
+      realpathSync(largeVideo),
+    ]);
+    expect(strictMixedRes.uploadedFiles).toEqual([]);
+
+    // 7. Bounded fd read overflow (e.g., concurrent file growth between fstatSync and readSync)
+    //    returns null when returnNullOnOverflow=true and throws UPLOAD_PATH_BLOCKED when false.
+    const emptyFile = join(workDir, 'empty.txt');
+    writeFileSync(emptyFile, '');
+    const openRo = (p: string) => openSync(p, constants.O_RDONLY);
+
+    const fdLargeA = openRo(largeVideo);
+    try {
+      expect(readFdBounded(fdLargeA, 16, true)).toBeNull();
+    } finally {
+      closeSync(fdLargeA);
+    }
+
+    const fdLargeB = openRo(largeVideo);
+    try {
+      expectBlocked(() => readFdBounded(fdLargeB, 16, false), /exceeded limit during read/i);
+    } finally {
+      closeSync(fdLargeB);
+    }
+
+    const fdEmpty = openRo(emptyFile);
+    try {
+      expect(readFdBounded(fdEmpty, 0, true)?.length).toBe(0);
+    } finally {
+      closeSync(fdEmpty);
+    }
+
+    const fdNeg = openRo(smallVideo);
+    try {
+      expect(readFdBounded(fdNeg, -1, true)).toBeNull();
+      expectBlocked(() => readFdBounded(fdNeg, -1, false), /exceeded limit during read/i);
+    } finally {
+      closeSync(fdNeg);
+    }
   });
 });

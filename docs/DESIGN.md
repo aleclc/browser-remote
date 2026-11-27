@@ -76,7 +76,7 @@ flowchart TB
 | :--- | :--- | :--- |
 | **点击 / 悬停 / 双击** | Content Script 同步滚动视口（无 `rAF` 阻塞）+ 完整事件序列：`pointerover` → `mouseover` → `pointerdown` → `mousedown` → `focus` → `pointerup` → `mouseup` → `click` | `Input.dispatchMouseEvent`（应对极少数强校验 `event.isTrusted === true` 的风控组件或 WebGL Canvas） |
 | **表单与富文本输入** | 原生 `HTMLInputElement` / `HTMLTextAreaElement` 原型链 Setter（兼容 React/Vue 受控组件）+ `beforeinput` / `input` / `change`；`contenteditable`（ProseMirror/Slate/Lexical）优先走 `InputEvent('insertText')` / `execCommand('insertText')` | `Input.insertText` + `Input.dispatchKeyEvent` |
-| **本地文件上传** | Hub 读取本地文件字节流发给 Content Script → `new DataTransfer()` 构造 `File` 赋给 `input.files` 并触发 `input`/`change` | `DOM.setFileInputFiles`（超大文件流式挂载） |
+| **本地文件上传** | Hub 读取本地文件字节流发给 Content Script → `new DataTransfer()` 构造 `File` 赋给 `input.files` 并触发 `input`/`change`（`engine: "l1"` 或 L2 关闭/不可用时自动回退） | `DOM.setFileInputFiles`（`engine: "auto"` 且 L2 开启时优先使用，触发原生 `isTrusted: true` 事件并支持超大文件直接挂载） |
 | **跨域 iframe 操控** | Manifest `all_frames: true` 注入所有子帧，Background 维护 `frameId` 映射表，生成带帧前缀引用（如 `@f2:e8`），直接向对应 `frameId` 发消息 | `Target.setAutoAttach` / 坐标偏移合成 |
 | **页面 JS 执行 (`eval`)** | `chrome.scripting.executeScript({ target: { tabId, frameIds }, world: 'MAIN' })` | `Runtime.evaluate`（支持严格 CSP 自动回退） |
 | **控制台与网络抓包** | 按需在 `MAIN` World 注入轻量 `console` / `fetch` / `XMLHttpRequest` 环状缓冲钩子 + Background `webRequest` 监听状态码与请求头 | `Network.enable` / `Runtime.consoleAPICalled` |

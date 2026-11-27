@@ -30,7 +30,7 @@ import {
   type StoredExtensionSettings,
 } from './ext-api.js';
 import { AiTabManager } from './tab-manager.js';
-import { ChromiumL2Engine } from './l2-cdp.js';
+import { ChromiumL2Engine, isCdpAttachError } from './l2-cdp.js';
 import {
   BackgroundNetworkTracker,
   captureVisibleTabCompressed,
@@ -78,6 +78,33 @@ function isCspEvalError(err: unknown): boolean {
     return true;
   }
   return name === 'EvalError' && /csp|policy|disallowed|refused|trusted|blocked/i.test(msg);
+}
+
+function isFallbackableCdpUploadError(err: unknown, frameId: number): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+
+  if (
+    /no tab with given id|no target with given id|tab \d+ not found|target closed|session closed|target element for `upload` must be|not a file input|requires local `files` paths|file not found|no such file/i.test(
+      msg,
+    ) ||
+    isFrameUnloadError(err)
+  ) {
+    return false;
+  }
+
+  if (isCdpAttachError(err)) {
+    return true;
+  }
+
+  // Cross-origin OOPIF cannot be pierced by top-level DOM.getDocument({ pierce: true });
+  // brem:prepare_l2 already resolved & verified the <input type="file"> inside frameId > 0.
+  if (frameId > 0 && /could not locate file input via cdp selector/i.test(msg)) {
+    return true;
+  }
+
+  return /another debugger|already attached|cannot attach|cannot debug|detached while handling command|debugger.*(?:not attached|detached|disabled|unavailable|restricted|permission)|l2 cdp (?:engine is unavailable|session was detached)|restricted target|cannot access|extensions gallery|not allowed|permission denied/i.test(
+    msg,
+  );
 }
 
 interface ActNavigationMonitor {
@@ -710,7 +737,7 @@ export class ExtensionBackgroundCoordinator {
         return this.execSnapshot(rawArgs as unknown as SnapshotArgs, explicitTabId, onMeta);
 
       case 'act':
-        return this.execAct(rawArgs as unknown as ActArgs, explicitTabId, onMeta);
+        return this.execAct(rawArgs as unknown as ActArgs, explicitTabId, onMeta, cmdCtx);
 
       case 'flow':
         return this.execFlow(rawArgs as unknown as FlowArgs, explicitTabId, cmdCtx, onMeta);
@@ -1698,6 +1725,7 @@ export class ExtensionBackgroundCoordinator {
     args: ActArgs,
     explicitTabId: number | undefined,
     onMeta: (engine: 'l1' | 'l2' | undefined, detail: string, tabId?: number) => void,
+    cmdCtx?: { aborted: boolean },
   ): Promise<ActResult> {
     const tab = await this.resolveOperatingTab(args.tabId ?? explicitTabId);
     const tabId = tab.id!;
@@ -1718,9 +1746,19 @@ export class ExtensionBackgroundCoordinator {
 
     const l2UnsupportedDomStateKind =
       args.kind === 'select' || args.kind === 'check' || args.kind === 'uncheck';
-    const wantL2 = args.engine === 'l2' && !l2UnsupportedDomStateKind;
-    if (wantL2) {
+    const requestedEngine = args.engine ?? 'auto';
+    const strictL2 = requestedEngine === 'l2' && !l2UnsupportedDomStateKind;
+    let wantL2 = strictL2;
+    let allowAutoUploadL1Fallback = false;
+
+    if (strictL2) {
       await this.l2Engine.assertAvailable();
+    } else if (args.kind === 'upload' && requestedEngine === 'auto') {
+      const l2Ready = await this.l2Engine.isAvailable();
+      if (l2Ready && Boolean(args.files?.length)) {
+        wantL2 = true;
+        allowAutoUploadL1Fallback = Boolean(args.uploadedFiles?.length);
+      }
     }
 
     await this.tabManager.markTabOperating(tabId, this.settings);
@@ -1746,11 +1784,15 @@ export class ExtensionBackgroundCoordinator {
       }
 
       const frameOffset =
-        frameId > 0 ? await this.resolveSubframeOffsetForL2(tabId, frameId) : { x: 0, y: 0 };
+        frameId > 0 && args.kind !== 'upload'
+          ? await this.resolveSubframeOffsetForL2(tabId, frameId)
+          : { x: 0, y: 0 };
 
+      // Strip base64 `uploadedFiles` before sending `brem:prepare_l2` so L2 does not redundantly IPC-clone file bytes.
+      const prepArgs = args.uploadedFiles ? { ...args, uploadedFiles: undefined } : args;
       const prep = (await this.sendToContent(
         tabId,
-        { type: 'brem:prepare_l2', frameId, args },
+        { type: 'brem:prepare_l2', frameId, args: prepArgs },
         frameId,
       )) as {
         baselineId: string;
@@ -1788,93 +1830,128 @@ export class ExtensionBackgroundCoordinator {
         prePendingUrl,
       );
 
+      let shouldFallbackUploadToL1 = false;
       try {
-        await this.l2Engine.dispatchTrustedAct(
-          tabId,
-          args,
-          topCoords,
-          prep.cssSelector,
-          topToCoords,
-        );
-
-        const recoverL2Nav = () =>
-          this.recoverActAfterNavigation(
+        try {
+          await this.l2Engine.dispatchTrustedAct(
             tabId,
             args,
-            preUrl,
-            preTitle,
-            'l2',
-            t0,
-            prep.targetRef,
-            {
-              preStatus,
-              alreadySawLoading: navMonitor.sawTabLoading,
-              mainFrameSeqBefore: navMonitor.mainFrameSeqBefore,
-              sawMainFrame: navMonitor.sawMainFrame,
-              frameId,
-            },
+            topCoords,
+            prep.cssSelector,
+            topToCoords,
           );
-
-        if (await navMonitor.hasNavigationStarted()) {
-          return await recoverL2Nav();
-        }
-        let waitedNavGrace = false;
-        if (prep.mayNavigate) {
-          waitedNavGrace = true;
-          if (await navMonitor.waitForNavSignal(150)) {
-            return await recoverL2Nav();
+        } catch (l2Err) {
+          if (args.kind === 'upload') {
+            await this.sendToContent(
+              tabId,
+              {
+                type: 'brem:finish_l2_diff',
+                frameId,
+                baselineId: prep.baselineId,
+                cleanupOnly: true,
+              },
+              frameId,
+            ).catch(() => undefined);
+          }
+          if (
+            allowAutoUploadL1Fallback &&
+            !cmdCtx?.aborted &&
+            isFallbackableCdpUploadError(l2Err, frameId)
+          ) {
+            shouldFallbackUploadToL1 = true;
+          } else {
+            throw l2Err;
           }
         }
 
-        let post: { diff?: ActResult['diff']; url?: string; title?: string };
-        try {
-          const waitedNet = await this.netTracker.waitForRequestsIdle(
-            tabId,
-            seqBefore,
-            args.settleMs ?? 50,
-            args.maxWaitMs ?? 300,
-          );
+        if (!shouldFallbackUploadToL1) {
+          const recoverL2Nav = () =>
+            this.recoverActAfterNavigation(
+              tabId,
+              args,
+              preUrl,
+              preTitle,
+              'l2',
+              t0,
+              prep.targetRef,
+              {
+                preStatus,
+                alreadySawLoading: navMonitor.sawTabLoading,
+                mainFrameSeqBefore: navMonitor.mainFrameSeqBefore,
+                sawMainFrame: navMonitor.sawMainFrame,
+                frameId,
+              },
+            );
+
           if (await navMonitor.hasNavigationStarted()) {
             return await recoverL2Nav();
           }
-          post = (await this.sendToContent(
-            tabId,
-            {
-              type: 'brem:finish_l2_diff',
+          let waitedNavGrace = false;
+          if (prep.mayNavigate) {
+            waitedNavGrace = true;
+            if (await navMonitor.waitForNavSignal(150)) {
+              return await recoverL2Nav();
+            }
+          }
+
+          let post: { diff?: ActResult['diff']; url?: string; title?: string };
+          try {
+            const waitedNet = await this.netTracker.waitForRequestsIdle(
+              tabId,
+              seqBefore,
+              args.settleMs ?? 50,
+              args.maxWaitMs ?? 300,
+            );
+            if (await navMonitor.hasNavigationStarted()) {
+              return await recoverL2Nav();
+            }
+            post = (await this.sendToContent(
+              tabId,
+              {
+                type: 'brem:finish_l2_diff',
+                frameId,
+                baselineId: prep.baselineId,
+                waitMs: waitedNet || waitedNavGrace ? 0 : 45,
+              },
               frameId,
-              baselineId: prep.baselineId,
-              waitMs: waitedNet || waitedNavGrace ? 0 : 45,
-            },
-            frameId,
-          )) as { diff?: ActResult['diff']; url?: string; title?: string };
-        } catch (err) {
-          if (isFrameUnloadError(err)) {
+            )) as { diff?: ActResult['diff']; url?: string; title?: string };
+          } catch (err) {
+            if (isFrameUnloadError(err)) {
+              return await recoverL2Nav();
+            }
+            throw err;
+          }
+
+          if (await navMonitor.hasNavigationStarted(post.url)) {
             return await recoverL2Nav();
           }
-          throw err;
+
+          const finalUrl = post.url ?? tab.url ?? '';
+          this.assertUrlAllowed(finalUrl);
+
+          return {
+            ok: true,
+            tabId,
+            kind: args.kind,
+            target: prep.targetRef,
+            engineUsed: 'l2',
+            elapsedMs: Math.round((performance.now() - t0) * 100) / 100,
+            url: finalUrl,
+            title: post.title ?? tab.title ?? '',
+            ...(post.diff ? { diff: post.diff } : {}),
+          };
         }
-
-        if (await navMonitor.hasNavigationStarted(post.url)) {
-          return await recoverL2Nav();
-        }
-
-        const finalUrl = post.url ?? tab.url ?? '';
-        this.assertUrlAllowed(finalUrl);
-
-        return {
-          ok: true,
-          tabId,
-          kind: args.kind,
-          target: prep.targetRef,
-          engineUsed: 'l2',
-          elapsedMs: Math.round((performance.now() - t0) * 100) / 100,
-          url: finalUrl,
-          title: post.title ?? tab.title ?? '',
-          ...(post.diff ? { diff: post.diff } : {}),
-        };
       } finally {
         navMonitor.dispose();
       }
+    }
+
+    if (args.kind === 'upload' && !args.uploadedFiles?.length) {
+      throw new Error(
+        args.files?.length
+          ? 'L1 upload requires inline file payload (`uploadedFiles`), which was skipped because the file exceeded the L1 inline limit or L2 CDP was expected. Enable L2 CDP in BrowserRemote panel to upload large files.'
+          : 'No file payload provided for `upload`.',
+      );
     }
 
     onMeta('l1', `act:${args.kind} ${args.ref ?? ''}`.trim(), tabId);
@@ -2144,8 +2221,18 @@ export class ExtensionBackgroundCoordinator {
               },
               tabId,
               () => undefined,
+              cmdCtx,
             );
-            stepResults.push({ step: i, op: 'act', kind: step.kind, target: res.target });
+            if (res.engineUsed === 'l2') {
+              onMeta('l2', `flow (${args.steps.length} steps)`, tabId);
+            }
+            stepResults.push({
+              step: i,
+              op: 'act',
+              kind: step.kind,
+              target: res.target,
+              engineUsed: res.engineUsed,
+            });
             break;
           }
 

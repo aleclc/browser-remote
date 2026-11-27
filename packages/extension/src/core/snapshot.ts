@@ -8,6 +8,7 @@ import {
 } from '@browser-remote/protocol';
 
 const MAX_SCAN_NODES = 6000;
+const MAX_HIDDEN_FILE_SCAN_NODES = 3000;
 const MAX_TEXT_LEN = 90;
 
 const INTERACTIVE_TAGS = new Set([
@@ -107,6 +108,26 @@ export function getElementByRef(doc: Document, refInput: string | number, frameI
   return el;
 }
 
+export function isFileInputElement(el: Element): boolean {
+  return (
+    el.tagName.toLowerCase() === 'input' &&
+    (el.getAttribute('type') || '').toLowerCase() === 'file'
+  );
+}
+
+function getParentElementOrShadowHost(el: Element): Element | null {
+  if (el.parentElement) return el.parentElement;
+  const root = el.getRootNode?.();
+  if (root && 'host' in root) {
+    return (root as ShadowRoot).host ?? null;
+  }
+  return null;
+}
+
+function isInertElement(el: Element): boolean {
+  return el.hasAttribute('inert') || Boolean((el as HTMLElement & { inert?: boolean }).inert);
+}
+
 /**
  * Zero-Reflow visibility check:
  * Uses native C++ `el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })`
@@ -151,6 +172,9 @@ export function isElementVisibleFast(el: Element): boolean {
     if ((cur as HTMLElement).hidden || cur.getAttribute('aria-hidden') === 'true') {
       return false;
     }
+    if (cur.tagName.toLowerCase() === 'dialog' && !cur.hasAttribute('open')) {
+      return false;
+    }
     const inlineStyle = cur.getAttribute('style');
     if (inlineStyle) {
       if (
@@ -161,7 +185,7 @@ export function isElementVisibleFast(el: Element): boolean {
         return false;
       }
     }
-    cur = cur.parentElement;
+    cur = getParentElementOrShadowHost(cur);
   }
   return true;
 }
@@ -303,6 +327,10 @@ export function getAccessibleName(el: Element): string {
       const val = cleanText((el as HTMLInputElement).value || el.getAttribute('value'));
       if (val) return val;
     }
+    if (type === 'file') {
+      const accept = cleanText(el.getAttribute('accept'));
+      if (accept) return accept;
+    }
     return '';
   }
   if (tag === 'select') {
@@ -363,6 +391,76 @@ function isOverlayContainer(el: Element): boolean {
   return false;
 }
 
+function isClosedOverlayOrHiddenPanel(el: Element): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'dialog') return true;
+  if (isOverlayContainer(el)) return true;
+  if (el.hasAttribute('popover')) return true;
+  const role = (el.getAttribute('role') || '').toLowerCase();
+  if (role === 'tabpanel') return true;
+  return false;
+}
+
+function isAncestorOrSelfShadowAware(ancestor: Element, node: Element): boolean {
+  let cur: Element | null = node;
+  while (cur) {
+    if (cur === ancestor) return true;
+    cur = getParentElementOrShadowHost(cur);
+  }
+  return false;
+}
+
+function getVisibleModals(doc: Document): Element[] {
+  const candidates = doc.querySelectorAll(
+    'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]',
+  );
+  const visible: Element[] = [];
+  for (let i = 0; i < candidates.length; i++) {
+    const modal = candidates[i]!;
+    if (isElementVisibleFast(modal)) {
+      visible.push(modal);
+    }
+  }
+  return visible;
+}
+
+function isBackgroundObscuredByModal(
+  container: Element,
+  getModals: () => Element[],
+): boolean {
+  if (container.getAttribute('aria-hidden') !== 'true') return false;
+  const modals = getModals();
+  for (let i = 0; i < modals.length; i++) {
+    const modal = modals[i]!;
+    if (
+      !isAncestorOrSelfShadowAware(container, modal) &&
+      !isAncestorOrSelfShadowAware(modal, container)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isInsideClosedOverlayOrHiddenPanel(
+  el: Element,
+  getModals: () => Element[],
+): boolean {
+  if (isInertElement(el)) return true;
+  let cur = getParentElementOrShadowHost(el);
+  while (cur) {
+    if (isInertElement(cur)) return true;
+    if (isClosedOverlayOrHiddenPanel(cur) && !isElementVisibleFast(cur)) {
+      return true;
+    }
+    if (isBackgroundObscuredByModal(cur, getModals)) {
+      return true;
+    }
+    cur = getParentElementOrShadowHost(cur);
+  }
+  return false;
+}
+
 function classifySection(
   el: Element,
   inherited: 'overlay' | 'main' | 'navigation' | null,
@@ -412,6 +510,15 @@ export function extractElementState(el: Element): {
       state.checked = Boolean(input.checked);
     } else if (input.value) {
       state.value = isSensitiveField(el) ? '[redacted]' : cleanText(input.value, 60);
+    } else if (type === 'file' && input.files && input.files.length > 0) {
+      const names = cleanText(
+        Array.from(input.files)
+          .map((f) => f.name)
+          .filter(Boolean)
+          .join(', '),
+        60,
+      );
+      if (names) state.value = names;
     }
   } else if (tag === 'select') {
     const sel = el as HTMLSelectElement;
@@ -466,6 +573,16 @@ export function isElementInViewport(
   const vpH = win?.innerHeight || doc.documentElement?.clientHeight || 800;
   const r = el.getBoundingClientRect();
   if (r.width === 0 && r.height === 0) {
+    if (isFileInputElement(el)) {
+      let anc = getParentElementOrShadowHost(el);
+      while (anc && anc !== doc.body && anc !== doc.documentElement) {
+        const ar = anc.getBoundingClientRect();
+        if (ar.width > 0 || ar.height > 0) {
+          return ar.bottom > 0 && ar.right > 0 && ar.top < vpH && ar.left < vpW;
+        }
+        anc = getParentElementOrShadowHost(anc);
+      }
+    }
     if (!hasLayoutEngine) {
       return r.top >= 0 && r.left >= 0 && r.top < vpH && r.left < vpW;
     }
@@ -629,9 +746,17 @@ export function collectDocumentSnapshot(
   const openModals: string[] = [];
 
   let scannedNodes = 0;
+  let hiddenScannedNodes = 0;
   let scanTruncated = false;
   let depthTruncated = false;
   let hasChildFrames = false;
+  let cachedVisibleModals: Element[] | null = null;
+  const getModals = (): Element[] => {
+    if (cachedVisibleModals === null) {
+      cachedVisibleModals = getVisibleModals(doc);
+    }
+    return cachedVisibleModals;
+  };
 
   const hasVisibleFrameInSubtree = (root: ParentNode & { children?: HTMLCollection }): boolean => {
     if ('querySelectorAll' in root && typeof root.querySelectorAll === 'function') {
@@ -670,10 +795,120 @@ export function collectDocumentSnapshot(
     }
   };
 
+  const recordInteractiveItem = (
+    el: Element,
+    effectiveSection: 'overlay' | 'main' | 'navigation',
+  ): void => {
+    const tag = el.tagName.toLowerCase();
+    // Skip individual <option> noise inside closed <select>; <select> itself carries selected value
+    if (tag === 'option') return;
+
+    const scopeCheck = matchesScope(effectiveSection, el);
+    if (!scopeCheck.ok) return;
+
+    const role = inferRole(el);
+    const name = getAccessibleName(el);
+    const state = extractElementState(el);
+    const queryHaystack = `${role} ${name} ${state.value ?? ''} ${state.href ?? ''} ${tag}`;
+
+    if (!matchesQueryText(queryHaystack)) return;
+
+    const ref = assignElementRef(el, store);
+    if (elementByRef.has(ref)) return;
+    elementByRef.set(ref, el);
+
+    const item: SnapshotElementItem = {
+      ref,
+      role,
+      name,
+      tag,
+      section: effectiveSection,
+      ...state,
+      ...(scopeCheck.inViewport !== undefined ? { inViewport: scopeCheck.inViewport } : {}),
+    };
+
+    if (effectiveSection === 'overlay') overlayBucket.push(item);
+    else if (effectiveSection === 'navigation') navBucket.push(item);
+    else mainBucket.push(item);
+  };
+
+  /**
+   * Collect hidden `<input type="file">` inside invisible upload wrappers
+   * (e.g. Semi Design `opacity: 0` wrapper + `display: none !important` input,
+   * Ant Design / Element UI hidden file inputs) without emitting hidden non-file nodes,
+   * starving the visible DOM scan budget, or entering closed dialogs / hidden tabpanels / inert subtrees.
+   */
+  const collectHiddenFileInputs = (
+    container: Element,
+    inheritedSection: 'overlay' | 'main' | 'navigation' | null,
+  ): void => {
+    if (
+      hiddenScannedNodes >= MAX_HIDDEN_FILE_SCAN_NODES ||
+      isClosedOverlayOrHiddenPanel(container) ||
+      isInertElement(container) ||
+      isBackgroundObscuredByModal(container, getModals)
+    ) {
+      return;
+    }
+    const hostShadow = (container as HTMLElement).shadowRoot;
+    if (container.children.length === 0 && !hostShadow) {
+      return;
+    }
+
+    const walkHiddenChildren = (
+      parent: ParentNode & { children?: HTMLCollection },
+      section: 'overlay' | 'main' | 'navigation' | null,
+    ): void => {
+      const kids = parent.children;
+      if (!kids) return;
+      for (let i = 0; i < kids.length; i++) {
+        if (hiddenScannedNodes >= MAX_HIDDEN_FILE_SCAN_NODES) return;
+        hiddenScannedNodes++;
+        const node = kids[i]!;
+        const nodeTag = node.tagName.toLowerCase();
+        if (
+          nodeTag === 'script' ||
+          nodeTag === 'style' ||
+          nodeTag === 'noscript' ||
+          nodeTag === 'template' ||
+          nodeTag === 'svg' ||
+          isInertElement(node)
+        ) {
+          continue;
+        }
+        if (isFileInputElement(node)) {
+          recordInteractiveItem(node, section ?? 'main');
+          continue;
+        }
+        if (
+          isClosedOverlayOrHiddenPanel(node) ||
+          isBackgroundObscuredByModal(node, getModals)
+        ) {
+          continue;
+        }
+        const nextSection = classifySection(node, section);
+        const sr = (node as HTMLElement).shadowRoot;
+        if (sr) walkHiddenChildren(sr, nextSection);
+        if (nodeTag !== 'select' && node.children.length > 0) {
+          walkHiddenChildren(node, nextSection);
+        }
+      }
+    };
+
+    const nextSection = classifySection(container, inheritedSection);
+    if (hostShadow) {
+      walkHiddenChildren(hostShadow, nextSection);
+    }
+    if (container.children.length > 0) {
+      walkHiddenChildren(container, nextSection);
+    }
+  };
+
   function walk(
     el: Element,
     semanticDepth: number,
     inheritedSection: 'overlay' | 'main' | 'navigation' | null,
+    insideInert = false,
   ): void {
     if (scannedNodes >= MAX_SCAN_NODES) {
       scanTruncated = true;
@@ -686,7 +921,16 @@ export function collectDocumentSnapshot(
       return;
     }
 
+    const isInert = insideInert || isInertElement(el);
+
     if (!isElementVisibleFast(el)) {
+      if (!isInert) {
+        if (isFileInputElement(el)) {
+          recordInteractiveItem(el, inheritedSection ?? 'main');
+        } else {
+          collectHiddenFileInputs(el, inheritedSection);
+        }
+      }
       return;
     }
 
@@ -722,7 +966,7 @@ export function collectDocumentSnapshot(
           }
         }
         if (childDoc?.body) {
-          walk(childDoc.body, semanticDepth + 1, section);
+          walk(childDoc.body, semanticDepth + 1, section, isInert);
         }
       } catch {
         // Cross-origin iframe is handled via frameId aggregation in Background
@@ -735,33 +979,8 @@ export function collectDocumentSnapshot(
     const effectiveSection = section ?? 'main';
 
     if (interactive) {
-      // Skip individual <option> noise inside closed <select>; <select> itself carries selected value
-      if (tag === 'option') return;
-
-      const scopeCheck = matchesScope(effectiveSection, el);
-      if (scopeCheck.ok) {
-        const name = getAccessibleName(el);
-        const state = extractElementState(el);
-        const queryHaystack = `${role} ${name} ${state.value ?? ''} ${state.href ?? ''} ${tag}`;
-
-        if (matchesQueryText(queryHaystack)) {
-          const ref = assignElementRef(el, store);
-          elementByRef.set(ref, el);
-
-          const item: SnapshotElementItem = {
-            ref,
-            role,
-            name,
-            tag,
-            section: effectiveSection,
-            ...state,
-            ...(scopeCheck.inViewport !== undefined ? { inViewport: scopeCheck.inViewport } : {}),
-          };
-
-          if (effectiveSection === 'overlay') overlayBucket.push(item);
-          else if (effectiveSection === 'navigation') navBucket.push(item);
-          else mainBucket.push(item);
-        }
+      if (!(isInert && isFileInputElement(el))) {
+        recordInteractiveItem(el, effectiveSection);
       }
     } else if (
       mode === 'landmarks' &&
@@ -808,13 +1027,13 @@ export function collectDocumentSnapshot(
     if (shadow) {
       const shadowChildren = shadow.children;
       for (let i = 0; i < shadowChildren.length; i++) {
-        walk(shadowChildren[i]!, nextDepth, section);
+        walk(shadowChildren[i]!, nextDepth, section, isInert);
       }
     }
 
     const children = el.children;
     for (let i = 0; i < children.length; i++) {
-      walk(children[i]!, nextDepth, section);
+      walk(children[i]!, nextDepth, section, isInert);
     }
   }
 
@@ -957,6 +1176,52 @@ export function collectDocumentSnapshot(
   };
 }
 
+export interface ResolveLocatorOptions {
+  /**
+   * Allow matching hidden `<input type="file">` nodes (including inside invisible wrappers
+   * like Semi Design `opacity: 0` + `display: none !important`, Ant Design `display: none`,
+   * and Element UI `.el-upload__input`).
+   */
+  includeHiddenFileInputs?: boolean;
+  /**
+   * When true (used by `act` with `kind === 'upload'`), if candidates contain `<input type="file">`
+   * alongside non-file elements (e.g. `{ css: '#form input' }` or a wrapping `<label>` text locator),
+   * prefer `<input type="file">` candidates.
+   */
+  preferFileInputs?: boolean;
+  /**
+   * When true (used by `flow` `wait`/`assert`), do not fall back to `<input type="file">` nodes
+   * inside closed dialogs, hidden tabpanels, `inert` containers, or modal-obscured `aria-hidden` roots.
+   */
+  excludeClosedOverlayFileInputs?: boolean;
+}
+
+function querySelectorAllInShadowRoots(doc: Document, selector: string): Element[] {
+  const results: Element[] = [];
+  const seen = new Set<Element>();
+
+  function collectShadow(root: Document | ShadowRoot, matchRoot: boolean): void {
+    if (matchRoot) {
+      const matched = root.querySelectorAll(selector);
+      for (let i = 0; i < matched.length; i++) {
+        const el = matched[i]!;
+        if (!seen.has(el)) {
+          seen.add(el);
+          results.push(el);
+        }
+      }
+    }
+    const all = root.querySelectorAll('*');
+    for (let i = 0; i < all.length; i++) {
+      const sr = (all[i] as HTMLElement).shadowRoot;
+      if (sr) collectShadow(sr, true);
+    }
+  }
+
+  collectShadow(doc, false);
+  return results;
+}
+
 /**
  * Dynamic Locator Resolver (`{ role, text, css, exact, nth }`) for `act` & `flow`.
  */
@@ -964,77 +1229,200 @@ export function resolveElementByLocator(
   doc: Document,
   locator: ElementLocator,
   frameId = 0,
+  options: ResolveLocatorOptions = {},
 ): { el: Element; ref: string } | null {
   const store = getOrCreateRefStore(doc, frameId);
   const nth = locator.nth ?? 0;
+  const includeHiddenFile = Boolean(options.includeHiddenFileInputs);
+  const preferFile = Boolean(options.preferFileInputs);
+  const excludeClosedOverlay = Boolean(options.excludeClosedOverlayFileInputs);
+
+  let cachedVisibleModals: Element[] | null = null;
+  const getModals = (): Element[] => {
+    if (cachedVisibleModals === null) {
+      cachedVisibleModals = getVisibleModals(doc);
+    }
+    return cachedVisibleModals;
+  };
 
   if (locator.css) {
     const wantText = locator.text?.trim();
     const wantTextLower = wantText?.toLowerCase();
-    const nodes = Array.from(doc.querySelectorAll(locator.css)).filter(isElementVisibleFast);
-    const filtered = nodes.filter((el) => {
-      if (locator.role && inferRole(el) !== locator.role.toLowerCase()) return false;
-      if (wantText && wantTextLower) {
-        const accName = getAccessibleName(el);
-        const ownTxt = directTextContent(el);
-        const fullTxt = cleanText(el.textContent, 120);
-        if (locator.exact) {
-          if (accName !== wantText && ownTxt !== wantText && fullTxt !== wantText) {
-            return false;
-          }
-        } else {
-          const hay = `${accName} ${fullTxt}`.toLowerCase();
-          if (!hay.includes(wantTextLower)) {
-            return false;
+    const filterCssCandidates = (rawNodes: Element[]): Element[] =>
+      rawNodes.filter((el) => {
+        const visible = isElementVisibleFast(el);
+        if (!visible && !(includeHiddenFile && isFileInputElement(el))) {
+          return false;
+        }
+        if (locator.role && inferRole(el) !== locator.role.toLowerCase()) return false;
+        if (wantText && wantTextLower) {
+          const accName = getAccessibleName(el);
+          const ownTxt = directTextContent(el);
+          const fullTxt = cleanText(el.textContent, 120);
+          if (locator.exact) {
+            if (accName !== wantText && ownTxt !== wantText && fullTxt !== wantText) {
+              return false;
+            }
+          } else {
+            const hay = `${accName} ${fullTxt}`.toLowerCase();
+            if (!hay.includes(wantTextLower)) {
+              return false;
+            }
           }
         }
+        return true;
+      });
+
+    const partitionCandidates = (filtered: Element[]) => {
+      const activeFiles: Element[] = [];
+      const closedFiles: Element[] = [];
+      const activeOthers: Element[] = [];
+      const activeAll: Element[] = [];
+
+      for (let i = 0; i < filtered.length; i++) {
+        const el = filtered[i]!;
+        if (includeHiddenFile && isFileInputElement(el)) {
+          if (isInsideClosedOverlayOrHiddenPanel(el, getModals)) {
+            closedFiles.push(el);
+          } else {
+            activeFiles.push(el);
+            activeAll.push(el);
+          }
+        } else {
+          activeOthers.push(el);
+          activeAll.push(el);
+        }
       }
-      return true;
-    });
-    const picked = filtered[nth];
+      return { activeFiles, closedFiles, activeOthers, activeAll };
+    };
+
+    const pickFromPartition = (parts: ReturnType<typeof partitionCandidates>): Element | undefined => {
+      if (preferFile) {
+        if (parts.activeFiles.length > 0) return parts.activeFiles[nth];
+        if (!excludeClosedOverlay && parts.closedFiles.length > 0) return parts.closedFiles[nth];
+        return parts.activeOthers[nth];
+      }
+      if (includeHiddenFile) {
+        if (parts.activeAll.length > 0) return parts.activeAll[nth];
+        if (!excludeClosedOverlay && parts.closedFiles.length > 0) return parts.closedFiles[nth];
+        return undefined;
+      }
+      return parts.activeAll[nth];
+    };
+
+    const lightFiltered = filterCssCandidates(Array.from(doc.querySelectorAll(locator.css)));
+    const lightParts = partitionCandidates(lightFiltered);
+    const lightSatisfiedTopTier = preferFile
+      ? lightParts.activeFiles.length > nth
+      : lightParts.activeAll.length > nth;
+
+    let picked = lightSatisfiedTopTier ? pickFromPartition(lightParts) : undefined;
+    if (!picked) {
+      const shadowFiltered = filterCssCandidates(querySelectorAllInShadowRoots(doc, locator.css));
+      const mergedParts =
+        shadowFiltered.length > 0
+          ? partitionCandidates([...lightFiltered, ...shadowFiltered])
+          : lightParts;
+      picked = pickFromPartition(mergedParts);
+    }
     if (!picked) return null;
     return { el: picked, ref: assignElementRef(picked, store) };
   }
 
+  const fileMatches: Element[] = [];
+  const closedOverlayFileMatches: Element[] = [];
   const matches: Element[] = [];
   const wantRole = locator.role?.trim().toLowerCase();
   const wantText = locator.text?.trim();
   const wantTextLower = wantText?.toLowerCase();
 
-  function search(root: ParentNode & { children?: HTMLCollection }): void {
+  const matchesLocatorFilters = (el: Element): boolean => {
+    let ok = true;
+    if (wantRole) {
+      ok = inferRole(el) === wantRole;
+    } else {
+      ok = isInteractiveElement(el) || Boolean(wantText && directTextContent(el));
+    }
+    if (ok && wantText && wantTextLower) {
+      const accName = getAccessibleName(el);
+      const ownTxt = directTextContent(el);
+      if (locator.exact) {
+        ok = accName === wantText || ownTxt === wantText;
+      } else {
+        ok =
+          accName.toLowerCase().includes(wantTextLower) ||
+          ownTxt.toLowerCase().includes(wantTextLower);
+      }
+    }
+    return ok;
+  };
+
+  function search(
+    root: ParentNode & { children?: HTMLCollection },
+    ancestorHidden = false,
+    insideClosedOverlay = false,
+  ): void {
     const kids = root.children;
     if (!kids) return;
     for (let i = 0; i < kids.length; i++) {
-      if (matches.length > nth) return;
+      if (preferFile ? fileMatches.length > nth : matches.length > nth) return;
       const el = kids[i]!;
-      if (!isElementVisibleFast(el)) continue;
+      const tag = el.tagName.toLowerCase();
+      if (
+        tag === 'script' ||
+        tag === 'style' ||
+        tag === 'noscript' ||
+        tag === 'template' ||
+        tag === 'svg'
+      ) {
+        continue;
+      }
 
-      let ok = true;
-      if (wantRole) {
-        ok = inferRole(el) === wantRole;
-      } else {
-        ok = isInteractiveElement(el) || Boolean(wantText && directTextContent(el));
-      }
-      if (ok && wantText && wantTextLower) {
-        const accName = getAccessibleName(el);
-        const ownTxt = directTextContent(el);
-        if (locator.exact) {
-          ok = accName === wantText || ownTxt === wantText;
-        } else {
-          ok =
-            accName.toLowerCase().includes(wantTextLower) ||
-            ownTxt.toLowerCase().includes(wantTextLower);
+      const isFile = isFileInputElement(el);
+      const isClosedForSelf = insideClosedOverlay || isInertElement(el);
+      const visible = ancestorHidden ? false : isElementVisibleFast(el);
+
+      if (!visible) {
+        if (!includeHiddenFile) continue;
+        if (isFile && matchesLocatorFilters(el)) {
+          if (isClosedForSelf) {
+            closedOverlayFileMatches.push(el);
+          } else if (preferFile) {
+            fileMatches.push(el);
+            if (fileMatches.length > nth) return;
+          } else {
+            matches.push(el);
+            if (matches.length > nth) return;
+          }
         }
+        const nextClosedOverlay =
+          isClosedForSelf ||
+          isClosedOverlayOrHiddenPanel(el) ||
+          isBackgroundObscuredByModal(el, getModals);
+        const shadow = (el as HTMLElement).shadowRoot;
+        if (shadow) search(shadow, true, nextClosedOverlay);
+        if (tag !== 'select') {
+          search(el, true, nextClosedOverlay);
+        }
+        continue;
       }
-      if (ok) {
-        matches.push(el);
-        if (matches.length > nth) return;
+
+      if (matchesLocatorFilters(el)) {
+        if (includeHiddenFile && isFile && isClosedForSelf) {
+          closedOverlayFileMatches.push(el);
+        } else if (preferFile && isFile) {
+          fileMatches.push(el);
+          if (fileMatches.length > nth) return;
+        } else {
+          matches.push(el);
+          if (!preferFile && matches.length > nth) return;
+        }
       }
 
       const shadow = (el as HTMLElement).shadowRoot;
-      if (shadow) search(shadow);
-      if (el.tagName.toLowerCase() !== 'select') {
-        search(el);
+      if (shadow) search(shadow, false, isClosedForSelf);
+      if (tag !== 'select') {
+        search(el, false, isClosedForSelf);
       }
     }
   }
@@ -1043,7 +1431,18 @@ export function resolveElementByLocator(
     search(doc.body);
   }
 
-  const target = matches[nth];
+  const pool = preferFile
+    ? fileMatches.length > 0
+      ? fileMatches
+      : !excludeClosedOverlay && closedOverlayFileMatches.length > 0
+        ? closedOverlayFileMatches
+        : matches
+    : matches.length > 0
+      ? matches
+      : !excludeClosedOverlay
+        ? closedOverlayFileMatches
+        : [];
+  const target = pool[nth];
   if (!target) return null;
   return { el: target, ref: assignElementRef(target, store) };
 }

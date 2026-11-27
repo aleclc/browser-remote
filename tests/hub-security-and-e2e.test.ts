@@ -25,6 +25,7 @@ async function connectSimulatedExtension(params: {
   label: string;
   pairingToken: string;
   autoApprovePair?: boolean;
+  cdpAvailable?: boolean;
   blocklist?: string[];
   initialHtml?: string;
   initialUrl?: string;
@@ -234,7 +235,7 @@ async function connectSimulatedExtension(params: {
       userAgent: 'SimulatedChrome/134',
       extensionOrigin: params.origin,
       pairingToken: params.pairingToken,
-      cdpAvailable: true,
+      cdpAvailable: params.cdpAvailable ?? true,
       blocklist: params.blocklist ?? ['*.1password.com'],
       tabs: [
         {
@@ -813,6 +814,231 @@ describe('Singleton Hub Security, Multi-Browser Routing & Full E2E Protocols', (
     } finally {
       ipcClient.close();
       await ext.close();
+    }
+  });
+
+  it('adapts Hub upload preparation for cdpAvailable=true vs false (large files, auto/l1/l2, flow budgets, and unconditional security)', async () => {
+    const { realpathSync } = await import('node:fs');
+    const sizedHome = mkdtempSync(join(tmpdir(), 'brem-hub-upload-size-'));
+    const sizedHub = createHubServer({
+      homeDir: sizedHome,
+      port: 0,
+      uploadMaxInlineBytes: 16,
+      uploadMaxTotalInlineBytes: 24,
+    });
+    await sizedHub.start();
+
+    const extL2On = await connectSimulatedExtension({
+      port: sizedHub.port,
+      origin: 'chrome-extension://dddddddddddddddd',
+      profileId: 'Profile-l2on',
+      label: 'l2-enabled',
+      pairingToken: 'tok_l2on',
+      autoApprovePair: true,
+      cdpAvailable: true,
+    });
+    const extL2Off = await connectSimulatedExtension({
+      port: sizedHub.port,
+      origin: 'chrome-extension://eeeeeeeeeeeeeeee',
+      profileId: 'Profile-l2off',
+      label: 'l2-disabled',
+      pairingToken: 'tok_l2off',
+      autoApprovePair: true,
+      cdpAvailable: false,
+    });
+
+    const framesL2On: Array<{ command: string; args: Record<string, unknown> }> = [];
+    const framesL2Off: Array<{ command: string; args: Record<string, unknown> }> = [];
+    extL2On.ws.on('message', (raw) => {
+      const f = JSON.parse(String(raw)) as HubToExtensionFrame;
+      if (f.type === 'cmd') framesL2On.push({ command: f.command, args: f.args });
+    });
+    extL2Off.ws.on('message', (raw) => {
+      const f = JSON.parse(String(raw)) as HubToExtensionFrame;
+      if (f.type === 'cmd') framesL2Off.push({ command: f.command, args: f.args });
+    });
+
+    const smallFile = join(sizedHome, 'cover.png');
+    const medFileA = join(sizedHome, 'part-a.mp4');
+    const medFileB = join(sizedHome, 'part-b.mp4');
+    const largeVideo = join(sizedHome, 'main-video.mp4');
+    const dotSecret = join(sizedHome, '.env');
+
+    writeFileSync(smallFile, '12345678'); // 8 bytes (<= 16)
+    writeFileSync(medFileA, '12345678901234'); // 14 bytes (<= 16)
+    writeFileSync(medFileB, '12345678901234'); // 14 bytes (14+14=28 > 24 total cap)
+    writeFileSync(largeVideo, '0123456789abcdef0123456789abcdef'); // 32 bytes (> 16 per-file cap)
+    writeFileSync(dotSecret, 'SUPER_SECRET_LARGE_CONTENT_0123456789abcdef');
+
+    try {
+      await sizedHub.callTool('snapshot', { browser: 'Profile-l2on' });
+      await sizedHub.callTool('snapshot', { browser: 'Profile-l2off' });
+      framesL2On.length = 0;
+      framesL2Off.length = 0;
+
+      // 1. cdpAvailable=true + small file + engine omitted ('auto'): hydrates uploadedFiles for seamless L1 fallback
+      await sizedHub.callTool('act', {
+        browser: 'Profile-l2on',
+        kind: 'upload',
+        ref: '@e2',
+        files: [smallFile],
+      });
+      expect(framesL2On.at(-1)?.args.files).toEqual([realpathSync(smallFile)]);
+      expect(framesL2On.at(-1)?.args.uploadedFiles).toHaveLength(1);
+
+      // 2. cdpAvailable=true + large video (> L1 cap) + engine omitted ('auto'): NOT blocked by L1 cap; skips uploadedFiles cleanly!
+      //    (simulated ext only runs L1 handler so it rejects missing uploadedFiles, while we inspect exact Hub wire payload!)
+      await sizedHub
+        .callTool('act', {
+          browser: 'Profile-l2on',
+          kind: 'upload',
+          ref: '@e2',
+          files: [largeVideo],
+        })
+        .catch(() => undefined);
+      expect(framesL2On.at(-1)?.args.files).toEqual([realpathSync(largeVideo)]);
+      expect(framesL2On.at(-1)?.args.uploadedFiles).toBeUndefined();
+
+      // 3. cdpAvailable=true + mixed [small, large] OR combined > total cap + engine='auto': skips uploadedFiles atomically (NO partial payload!)
+      await sizedHub
+        .callTool('act', {
+          browser: 'Profile-l2on',
+          kind: 'upload',
+          ref: '@e2',
+          files: [smallFile, largeVideo],
+        })
+        .catch(() => undefined);
+      expect(framesL2On.at(-1)?.args.files).toEqual([realpathSync(smallFile), realpathSync(largeVideo)]);
+      expect(framesL2On.at(-1)?.args.uploadedFiles).toBeUndefined();
+
+      await sizedHub
+        .callTool('act', {
+          browser: 'Profile-l2on',
+          kind: 'upload',
+          ref: '@e2',
+          files: [medFileA, medFileB],
+        })
+        .catch(() => undefined);
+      expect(framesL2On.at(-1)?.args.files).toEqual([realpathSync(medFileA), realpathSync(medFileB)]);
+      expect(framesL2On.at(-1)?.args.uploadedFiles).toBeUndefined();
+
+      // 4. cdpAvailable=true + flow with [largeVideo, smallFile] in 'auto': large step skips inline without starving small step!
+      await sizedHub
+        .callTool('flow', {
+          browser: 'Profile-l2on',
+          steps: [
+            { op: 'act', kind: 'upload', ref: '@e2', files: [largeVideo] },
+            { op: 'act', kind: 'upload', ref: '@e2', files: [smallFile] },
+          ],
+        })
+        .catch(() => undefined);
+      const flowWireSteps = framesL2On.at(-1)?.args.steps as Array<Record<string, unknown>>;
+      expect(flowWireSteps[0]?.files).toEqual([realpathSync(largeVideo)]);
+      expect(flowWireSteps[0]?.uploadedFiles).toBeUndefined();
+      expect(flowWireSteps[1]?.files).toEqual([realpathSync(smallFile)]);
+      expect(flowWireSteps[1]?.uploadedFiles).toHaveLength(1);
+
+      // 4b. cdpAvailable=true + flow mixing earlier optional auto uploads with a later strict engine='l1' upload:
+      //     strict L1 MUST NEVER be starved by optional fallback payloads! Hub evicts largest optional payload first
+      //     so total wire bytes stay <= uploadMaxTotalInlineBytes (24), while preserving smaller optional fallback.
+      await sizedHub
+        .callTool('flow', {
+          browser: 'Profile-l2on',
+          steps: [
+            { op: 'act', kind: 'upload', engine: 'auto', ref: '@e2', files: [smallFile] }, // 8B optional
+            { op: 'act', kind: 'upload', engine: 'auto', ref: '@e2', files: [medFileA] }, // 14B optional (evicted!)
+            { op: 'act', kind: 'upload', engine: 'l1', ref: '@e2', files: [medFileB] }, // 14B required (8+14=22 <= 24)
+          ],
+        })
+        .catch(() => undefined);
+      const mixedFlowSteps = framesL2On.at(-1)?.args.steps as Array<Record<string, unknown>>;
+      expect(mixedFlowSteps[0]?.files).toEqual([realpathSync(smallFile)]);
+      expect(mixedFlowSteps[0]?.uploadedFiles).toHaveLength(1); // smaller 8B fallback kept!
+      expect(mixedFlowSteps[1]?.files).toEqual([realpathSync(medFileA)]);
+      expect(mixedFlowSteps[1]?.uploadedFiles).toBeUndefined(); // bulky 14B optional fallback evicted!
+      expect(mixedFlowSteps[2]?.files).toEqual([realpathSync(medFileB)]);
+      expect(mixedFlowSteps[2]?.uploadedFiles).toHaveLength(1); // required 14B L1 succeeded!
+
+      // 4c. Two strict engine='l1' steps in the same flow exceeding uploadMaxTotalInlineBytes (14+14=28 > 24) STILL reject!
+      const countBeforeOverBudgetL1Flow = framesL2On.length;
+      await expect(
+        sizedHub.callTool('flow', {
+          browser: 'Profile-l2on',
+          steps: [
+            { op: 'act', kind: 'upload', engine: 'l1', ref: '@e2', files: [medFileA] },
+            { op: 'act', kind: 'upload', engine: 'l1', ref: '@e2', files: [medFileB] },
+          ],
+        }),
+      ).rejects.toThrow(/combined inline file size exceeds limit/i);
+      expect(framesL2On.length).toBe(countBeforeOverBudgetL1Flow);
+
+      // 5. cdpAvailable=true + strict engine='l1' + large video -> STILL blocked by L1 inline limit before reaching extension!
+      const countBeforeStrictL1 = framesL2On.length;
+      await expect(
+        sizedHub.callTool('act', {
+          browser: 'Profile-l2on',
+          kind: 'upload',
+          ref: '@e2',
+          engine: 'l1',
+          files: [largeVideo],
+        }),
+      ).rejects.toThrow(/exceeds L1 inline limit/i);
+      expect(framesL2On.length).toBe(countBeforeStrictL1);
+
+      // 6. Security checks STILL block large dot-files on cdpAvailable=true before reaching extension!
+      await expect(
+        sizedHub.callTool('act', {
+          browser: 'Profile-l2on',
+          kind: 'upload',
+          ref: '@e2',
+          files: [dotSecret],
+        }),
+      ).rejects.toThrow(/Upload blocked.*hidden dot-prefixed/i);
+      expect(framesL2On.length).toBe(countBeforeStrictL1);
+
+      // 7. cdpAvailable=false + small file + engine='auto' -> hydrates uploadedFiles & succeeds
+      const l2OffSmallRes = (await sizedHub.callTool('act', {
+        browser: 'Profile-l2off',
+        kind: 'upload',
+        ref: '@e2',
+        files: [smallFile],
+      })) as { ok: boolean };
+      expect(l2OffSmallRes.ok).toBe(true);
+      expect(framesL2Off.at(-1)?.args.uploadedFiles).toHaveLength(1);
+
+      // 8. cdpAvailable=false + large video (or combined > total cap) + engine='auto' -> rejected at Hub BEFORE reaching extension!
+      const countBeforeL2OffLarge = framesL2Off.length;
+      await expect(
+        sizedHub.callTool('act', {
+          browser: 'Profile-l2off',
+          kind: 'upload',
+          ref: '@e2',
+          files: [largeVideo],
+        }),
+      ).rejects.toThrow(/exceeds L1 inline limit.*L2 CDP is disabled/i);
+      await expect(
+        sizedHub.callTool('act', {
+          browser: 'Profile-l2off',
+          kind: 'upload',
+          ref: '@e2',
+          files: [medFileA, medFileB],
+        }),
+      ).rejects.toThrow(/combined inline file size exceeds limit/i);
+      await expect(
+        sizedHub.callTool('flow', {
+          browser: 'Profile-l2off',
+          steps: [
+            { op: 'act', kind: 'upload', ref: '@e2', files: [smallFile] },
+            { op: 'act', kind: 'upload', ref: '@e2', files: [largeVideo] },
+          ],
+        }),
+      ).rejects.toThrow(/exceeds L1 inline limit.*L2 CDP is disabled/i);
+      expect(framesL2Off.length).toBe(countBeforeL2OffLarge);
+    } finally {
+      await extL2On.close();
+      await extL2Off.close();
+      await sizedHub.stop();
+      rmSync(sizedHome, { recursive: true, force: true });
     }
   });
 });

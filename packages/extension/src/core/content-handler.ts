@@ -8,7 +8,7 @@ import {
 } from '@browser-remote/protocol';
 import {
   collectDocumentSnapshot,
-  isElementVisibleFast,
+  isFileInputElement,
   resolveElementByLocator,
 } from './snapshot.js';
 import {
@@ -66,6 +66,7 @@ export type ContentScriptRequest =
       frameId: number;
       baselineId: string;
       waitMs?: number;
+      cleanupOnly?: boolean;
     }
   | {
       type: 'brem:emit_frame_probe';
@@ -96,6 +97,10 @@ export type ContentScriptRequest =
     };
 
 const pendingBaselines = new Map<string, ReturnType<typeof captureDiffBaseline>>();
+const pendingL2UploadElements = new Map<
+  string,
+  { el: Element; timer: ReturnType<typeof setTimeout> }
+>();
 const frameProbeOffsets = new Map<string, { x: number; y: number }>();
 const frameProbeWaiters = new Map<string, (coords: { x: number; y: number }) => void>();
 
@@ -185,12 +190,21 @@ function checkCondition(
   const wantHidden = cond.state === 'hidden';
 
   if (cond.selector && !cond.role && !cond.text) {
-    const el = doc.querySelector(cond.selector);
-    const visible = Boolean(el && isElementVisibleFast(el));
+    const found = resolveElementByLocator(
+      doc,
+      { css: cond.selector, exact: false, nth: 0 },
+      frameId,
+      {
+        includeHiddenFileInputs: true,
+        excludeClosedOverlayFileInputs: true,
+      },
+    );
+    const visible = Boolean(found);
     return wantHidden ? !visible : visible;
   }
 
   if (cond.role || cond.selector) {
+    const wantFileRole = cond.role?.trim().toLowerCase() === 'fileinput';
     const locator: ElementLocator = {
       css: cond.selector,
       role: cond.role,
@@ -198,7 +212,10 @@ function checkCondition(
       exact: false,
       nth: 0,
     };
-    const found = resolveElementByLocator(doc, locator, frameId);
+    const found = resolveElementByLocator(doc, locator, frameId, {
+      includeHiddenFileInputs: Boolean(cond.selector || wantFileRole),
+      excludeClosedOverlayFileInputs: true,
+    });
     return wantHidden ? !found : Boolean(found);
   }
 
@@ -366,90 +383,112 @@ export async function handleContentRequest(
       let cssSelector: string | undefined;
       let mayNavigate = false;
 
-      if (req.args.ref || req.args.locator) {
-        const { el, ref } = resolveTargetElement(doc, {
-          kind: req.args.kind,
-          ref: req.args.ref,
-          locator: req.args.locator,
-          frameId: req.frameId,
-        });
-        mayNavigate = mayElementTriggerSameTabNavigation(
-          el,
-          el.ownerDocument ?? doc,
-          req.frameId,
-          req.args.kind,
-          req.args.modifiers,
-          req.args.key,
-        );
-
-        const sameFrameDragTarget =
-          req.args.kind === 'drag' &&
-          (Boolean(req.args.toLocator) ||
-            (Boolean(req.args.toRef) &&
-              parseElementRef(req.args.toRef!).frameId === req.frameId));
-
-        if (sameFrameDragTarget) {
-          const dest = resolveTargetElement(doc, {
-            kind: 'drag',
-            ref: req.args.toRef,
-            locator: req.args.toLocator,
+      try {
+        if (req.args.ref || req.args.locator || req.args.kind === 'upload') {
+          const { el, ref } = resolveTargetElement(doc, {
+            kind: req.args.kind,
+            ref: req.args.ref,
+            locator: req.args.locator,
             frameId: req.frameId,
           });
-          scrollElementIntoViewFast(el, 'nearest');
-          scrollElementIntoViewFast(dest.el, 'nearest');
-          const srcRect = measureElementCenter(el);
-          const destRect = measureElementCenter(dest.el);
-          coords = { x: srcRect.x, y: srcRect.y };
-          toCoords = {
-            x: Math.round(destRect.x + (req.args.deltaX ?? 0)),
-            y: Math.round(destRect.y + (req.args.deltaY ?? 0)),
-          };
-          targetRef = `${ref} -> ${dest.ref}`;
-        } else {
-          const rect = scrollAndMeasureElement(el);
-          targetRef = ref;
-          coords = { x: rect.x, y: rect.y };
-          if (
-            req.args.kind === 'drag' &&
-            !req.args.toRef &&
-            (req.args.deltaX !== undefined || req.args.deltaY !== undefined)
-          ) {
-            toCoords = {
-              x: Math.round(rect.x + (req.args.deltaX ?? 0)),
-              y: Math.round(rect.y + (req.args.deltaY ?? 0)),
-            };
-            targetRef = `${ref} -> (${req.args.deltaX ?? 0}, ${req.args.deltaY ?? 0})`;
-          }
-        }
+          mayNavigate = mayElementTriggerSameTabNavigation(
+            el,
+            el.ownerDocument ?? doc,
+            req.frameId,
+            req.args.kind,
+            req.args.modifiers,
+            req.args.key,
+          );
 
-        if (req.args.kind === 'upload') {
-          el.setAttribute('data-brem-l2-id', baselineId);
-          cssSelector = `[data-brem-l2-id="${baselineId}"]`;
-          setTimeout(() => {
-            el.removeAttribute('data-brem-l2-id');
-          }, 5000);
+          const sameFrameDragTarget =
+            req.args.kind === 'drag' &&
+            (Boolean(req.args.toLocator) ||
+              (Boolean(req.args.toRef) &&
+                parseElementRef(req.args.toRef!).frameId === req.frameId));
+
+          if (req.args.kind === 'upload') {
+            if (!isFileInputElement(el)) {
+              throw new Error('Target element for `upload` must be `<input type="file">`.');
+            }
+            const rect = measureElementCenter(el);
+            targetRef = ref;
+            coords = { x: rect.x, y: rect.y };
+            el.setAttribute('data-brem-l2-id', baselineId);
+            cssSelector = `[data-brem-l2-id="${baselineId}"]`;
+            const cleanupTimer = setTimeout(() => {
+              if (el.getAttribute('data-brem-l2-id') === baselineId) {
+                el.removeAttribute('data-brem-l2-id');
+              }
+              pendingL2UploadElements.delete(baselineId);
+            }, 5000);
+            (cleanupTimer as { unref?: () => void }).unref?.();
+            pendingL2UploadElements.set(baselineId, { el, timer: cleanupTimer });
+          } else if (sameFrameDragTarget) {
+            const dest = resolveTargetElement(doc, {
+              kind: 'drag',
+              ref: req.args.toRef,
+              locator: req.args.toLocator,
+              frameId: req.frameId,
+            });
+            scrollElementIntoViewFast(el, 'nearest');
+            scrollElementIntoViewFast(dest.el, 'nearest');
+            const srcRect = measureElementCenter(el);
+            const destRect = measureElementCenter(dest.el);
+            coords = { x: srcRect.x, y: srcRect.y };
+            toCoords = {
+              x: Math.round(destRect.x + (req.args.deltaX ?? 0)),
+              y: Math.round(destRect.y + (req.args.deltaY ?? 0)),
+            };
+            targetRef = `${ref} -> ${dest.ref}`;
+          } else {
+            const rect = scrollAndMeasureElement(el);
+            targetRef = ref;
+            coords = { x: rect.x, y: rect.y };
+            if (
+              req.args.kind === 'drag' &&
+              !req.args.toRef &&
+              (req.args.deltaX !== undefined || req.args.deltaY !== undefined)
+            ) {
+              toCoords = {
+                x: Math.round(rect.x + (req.args.deltaX ?? 0)),
+                y: Math.round(rect.y + (req.args.deltaY ?? 0)),
+              };
+              targetRef = `${ref} -> (${req.args.deltaX ?? 0}, ${req.args.deltaY ?? 0})`;
+            }
+          }
+        } else if (req.args.kind === 'press' && req.args.key === 'Enter') {
+          mayNavigate = mayElementTriggerSameTabNavigation(
+            doc.activeElement,
+            doc,
+            req.frameId,
+            req.args.kind,
+            req.args.modifiers,
+            req.args.key,
+          );
         }
-      } else if (req.args.kind === 'press' && req.args.key === 'Enter') {
-        mayNavigate = mayElementTriggerSameTabNavigation(
-          doc.activeElement,
-          doc,
-          req.frameId,
-          req.args.kind,
-          req.args.modifiers,
-          req.args.key,
-        );
+      } catch (prepErr) {
+        pendingBaselines.delete(baselineId);
+        throw prepErr;
       }
 
       return { baselineId, coords, toCoords, targetRef, cssSelector, mayNavigate };
     }
 
     case 'brem:finish_l2_diff': {
-      const tagged = doc.querySelector(`[data-brem-l2-id="${req.baselineId}"]`);
-      if (tagged) tagged.removeAttribute('data-brem-l2-id');
+      const pendingUpload = pendingL2UploadElements.get(req.baselineId);
+      pendingL2UploadElements.delete(req.baselineId);
+      if (pendingUpload) {
+        clearTimeout(pendingUpload.timer);
+      }
+      const tagged =
+        pendingUpload?.el ?? doc.querySelector(`[data-brem-l2-id="${req.baselineId}"]`);
+      if (tagged && tagged.getAttribute('data-brem-l2-id') === req.baselineId) {
+        tagged.removeAttribute('data-brem-l2-id');
+      }
 
       const baseline = pendingBaselines.get(req.baselineId);
       pendingBaselines.delete(req.baselineId);
-      if (!baseline) {
+      if (req.cleanupOnly || !baseline) {
         return {
           diff: undefined,
           url: doc.defaultView?.location?.href ?? '',

@@ -2794,4 +2794,828 @@ describe('ExtensionBackgroundCoordinator (Multi-Frame, Tab Group/Mute, L2 CDP & 
 
     await coordinator.dispose();
   });
+
+  it('uploads to hidden Semi Design / Ant Design / Element UI & Shadow DOM <input type="file"> across L1, L2 CDP, and flow', async () => {
+    const { realpathSync, writeFileSync } = await import('node:fs');
+    const coverFile = join(tempHome, 'thumb-cover.png');
+    writeFileSync(coverFile, 'png-cover-bytes');
+    const canonicalCoverFile = realpathSync(coverFile);
+
+    topWin.happyDOM.setURL('https://creator.douyin.example/creator-micro/content/post/video');
+    topWin.document.title = '抖音创作者中心';
+    topWin.document.body.innerHTML = `
+      <main>
+        <input id="main-video-file" type="file" accept="video/*" />
+        <button id="open-cover-btn" type="button">设置封面</button>
+        <div class="ant-upload">
+          <input id="ant-hidden-input" type="file" accept="image/*" style="display: none;" />
+          <button id="ant-trigger" type="button">Ant Upload</button>
+        </div>
+        <div class="el-upload">
+          <input id="el-hidden-input" class="el-upload__input" type="file" name="el_cover" />
+          <button id="el-trigger" type="button">Element Upload</button>
+        </div>
+        <div id="shadow-uploader" style="opacity: 0"></div>
+        <div id="backend-shadow-uploader" style="opacity: 0"></div>
+      </main>
+      <div class="semi-modal-wrap" style="display: none">
+        <div role="dialog" aria-modal="true" class="semi-modal">
+          <div class="semi-upload" style="opacity: 0">
+            <input id="closed-semi-input" type="file" class="semi-upload-hidden-input" accept="image/*" style="display: none !important" />
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Element UI stylesheet-hidden input simulated via checkVisibility() => false
+    const elHiddenInput = topWin.document.getElementById('el-hidden-input') as HTMLInputElement & {
+      checkVisibility?: () => boolean;
+    };
+    elHiddenInput.checkVisibility = () => false;
+
+    const antHiddenInput = topWin.document.getElementById('ant-hidden-input') as HTMLInputElement;
+    let antUploadedName = '';
+    antHiddenInput.addEventListener('change', () => {
+      antUploadedName = antHiddenInput.files?.[0]?.name ?? '';
+    });
+
+    let elUploadedName = '';
+    elHiddenInput.addEventListener('change', () => {
+      elUploadedName = elHiddenInput.files?.[0]?.name ?? '';
+    });
+
+    // Shadow DOM hidden file input
+    const shadowHost = topWin.document.getElementById('shadow-uploader')!;
+    const shadowRoot = shadowHost.attachShadow({ mode: 'open' });
+    shadowRoot.innerHTML = `<input id="shadow-cover-input" class="shadow-cover-file" type="file" style="display: none !important" />`;
+    const shadowCoverInput = shadowRoot.getElementById('shadow-cover-input') as HTMLInputElement;
+
+    // Second Shadow DOM hidden file input simulating CDP pierced node returning nodeId: 0 + backendNodeId
+    const backendShadowHost = topWin.document.getElementById('backend-shadow-uploader')!;
+    const backendShadowRoot = backendShadowHost.attachShadow({ mode: 'open' });
+    backendShadowRoot.innerHTML = `<input id="backend-shadow-input" class="backend-shadow-file" type="file" style="display: none !important" />`;
+    const backendShadowInput = backendShadowRoot.getElementById(
+      'backend-shadow-input',
+    ) as HTMLInputElement;
+
+    // Clicking "设置封面" opens the Semi Design cover modal dynamically!
+    let semiCoverInput: (HTMLInputElement & { checkVisibility?: () => boolean }) | null = null;
+    topWin.document.getElementById('open-cover-btn')!.addEventListener('click', () => {
+      const modal = topWin.document.createElement('div');
+      modal.className = 'semi-modal';
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-modal', 'true');
+      modal.setAttribute('aria-label', '设置封面');
+      modal.innerHTML = `
+        <div class="semi-modal-content">
+          <div class="semi-upload upload-BvM5FF" style="opacity: 0">
+            <input
+              id="semi-cover-input"
+              type="file"
+              class="semi-upload-hidden-input"
+              accept="image/*"
+              style="display: none !important"
+            />
+            <div class="semi-upload-add">上传封面</div>
+          </div>
+          <button id="cover-done-btn" type="button">完成</button>
+        </div>
+      `;
+      topWin.document.body.appendChild(modal);
+      const wrap = modal.querySelector('.semi-upload') as HTMLElement & {
+        checkVisibility?: () => boolean;
+      };
+      semiCoverInput = modal.querySelector('.semi-upload-hidden-input') as HTMLInputElement & {
+        checkVisibility?: () => boolean;
+      };
+      wrap.checkVisibility = () => false;
+      semiCoverInput.checkVisibility = () => false;
+    });
+
+    const storageData: Record<string, unknown> = {
+      brem_settings_v1: {
+        profileId: 'Profile-upload1',
+        label: 'upload-chrome',
+        pairingToken: 'tok_upload',
+        paired: true,
+        hubHost: '127.0.0.1',
+        hubPort: hub.port,
+        blocklist: ['*.1password.com'],
+        autoMuteBackground: true,
+        enableTabGrouping: false,
+        enableL2Cdp: true,
+      },
+    };
+
+    const tabs = [
+      {
+        id: 10,
+        windowId: 1,
+        index: 0,
+        title: '抖音创作者中心',
+        url: 'https://creator.douyin.example/creator-micro/content/post/video',
+        active: true,
+        status: 'complete',
+        mutedInfo: { muted: false },
+        groupId: -1,
+      },
+    ];
+
+    const cdpCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const mainVideoInput = topWin.document.getElementById('main-video-file')!;
+    let uiListener:
+      | ((msg: unknown, sender: unknown, sendResponse: (res: unknown) => void) => boolean)
+      | null = null;
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (globalThis as any).chrome = {
+      runtime: {
+        getManifest: () => ({ permissions: ['tabs', 'scripting', 'storage', 'debugger'] }),
+        onMessage: {
+          addListener: (
+            fn: (msg: unknown, sender: unknown, sendResponse: (res: unknown) => void) => boolean,
+          ) => {
+            uiListener = fn;
+          },
+        },
+        sendMessage: async () => undefined,
+      },
+      storage: {
+        local: {
+          get: async (k: string) => ({ [k]: storageData[k] }),
+          set: async (obj: Record<string, unknown>) => Object.assign(storageData, obj),
+        },
+      },
+      permissions: {
+        contains: async () => true,
+      },
+      tabs: {
+        query: async () => tabs,
+        get: async () => tabs[0],
+        update: async () => tabs[0],
+        onCreated: { addListener: () => undefined },
+        onActivated: { addListener: () => undefined },
+        onRemoved: { addListener: () => undefined },
+        onUpdated: { addListener: () => undefined },
+        sendMessage: async (_tabId: number, req: ContentScriptRequest) =>
+          handleContentRequest(topWin.document as unknown as Document, req),
+      },
+      scripting: {
+        executeScript: async () => [{ frameId: 0, result: null }],
+      },
+      debugger: {
+        onDetach: { addListener: () => undefined },
+        attach: async () => undefined,
+        detach: async () => undefined,
+        sendCommand: async (_target: unknown, method: string, params: Record<string, unknown>) => {
+          cdpCalls.push({ method, params });
+          if (method === 'DOM.getDocument') {
+            if (params.pierce) {
+              const shadowTag = shadowCoverInput.getAttribute('data-brem-l2-id');
+              const backendShadowTag = backendShadowInput.getAttribute('data-brem-l2-id');
+              return {
+                root: {
+                  nodeId: 1,
+                  nodeName: '#document',
+                  children: [
+                    {
+                      nodeId: 2,
+                      nodeName: 'DIV',
+                      shadowRoots: [
+                        {
+                          nodeId: 3,
+                          nodeName: '#document-fragment',
+                          children: [
+                            {
+                              nodeId: 555,
+                              nodeName: 'INPUT',
+                              attributes: [
+                                'type',
+                                'file',
+                                ...(shadowTag ? ['data-brem-l2-id', shadowTag] : []),
+                              ],
+                            },
+                            {
+                              nodeId: 0,
+                              backendNodeId: 777,
+                              nodeName: 'INPUT',
+                              attributes: [
+                                'TYPE',
+                                'file',
+                                ...(backendShadowTag ? ['data-brem-l2-id', backendShadowTag] : []),
+                              ],
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              };
+            }
+            return { root: { nodeId: 1 } };
+          }
+          if (method === 'DOM.querySelector') {
+            const sel = String(params.selector || '');
+            const matched = topWin.document.querySelector(sel);
+            if (matched === semiCoverInput && semiCoverInput) return { nodeId: 333 };
+            if (matched === mainVideoInput) return { nodeId: 111 };
+            return { nodeId: 0 };
+          }
+          return {};
+        },
+      },
+    };
+
+    const coordinator = new ExtensionBackgroundCoordinator();
+    await coordinator.init();
+    await new Promise((r) => setTimeout(r, 60));
+
+    await new Promise<void>((resolve) => {
+      uiListener!({ type: 'ui:pair_approve' }, {}, () => resolve());
+    });
+
+    // 1. Flow: click "设置封面" -> wait directly on hidden Semi Design file input (ignoring earlier closed modal!)
+    //    -> assert fileinput role -> L2 upload to hidden Semi Design cover input
+    //    -> L1 upload to hidden Ant Design & Element UI inputs -> snapshot verifies overlay fileinput!
+    const flowRes = (await hub.callTool('flow', {
+      tabId: 10,
+      steps: [
+        { op: 'act', kind: 'click', locator: { css: '#open-cover-btn' } },
+        { op: 'wait', selector: 'input.semi-upload-hidden-input' },
+        { op: 'assert', role: 'fileinput', text: 'image/*' },
+        {
+          op: 'act',
+          kind: 'upload',
+          engine: 'l2',
+          locator: { css: 'input.semi-upload-hidden-input' },
+          files: [coverFile],
+        },
+        {
+          op: 'act',
+          kind: 'upload',
+          engine: 'l1',
+          locator: { css: '.ant-upload input[type="file"]' },
+          files: [coverFile],
+        },
+        {
+          op: 'act',
+          kind: 'upload',
+          engine: 'l1',
+          locator: { css: 'input.el-upload__input' },
+          files: [coverFile],
+        },
+      ],
+      finalSnapshot: true,
+    })) as { ok: boolean; completedSteps: number; snapshot?: { tree: string } };
+
+    expect(flowRes.ok).toBe(true);
+    expect(flowRes.completedSteps).toBe(6);
+    expect(flowRes.snapshot?.tree).toContain('[Overlay / Dialog');
+    expect(flowRes.snapshot?.tree).toContain('fileinput "image/*"');
+
+    // L2 CDP targeted the hidden Semi Design cover input (nodeId 333), NOT main video input (111), and cleaned up data-brem-l2-id!
+    const semiSetFiles = cdpCalls.find(
+      (c) => c.method === 'DOM.setFileInputFiles' && c.params.nodeId === 333,
+    );
+    expect(semiSetFiles?.params.files).toEqual([canonicalCoverFile]);
+    expect(semiCoverInput!.hasAttribute('data-brem-l2-id')).toBe(false);
+
+    // L1 uploads hydrated base64 via Hub and populated Ant Design & Element UI hidden inputs!
+    expect(antUploadedName).toBe('thumb-cover.png');
+    expect(elUploadedName).toBe('thumb-cover.png');
+
+    // 2. Direct L2 act upload targeting hidden file input inside open Shadow DOM falls back to DOM.getDocument({ depth: -1, pierce: true })!
+    const shadowUploadRes = (await hub.callTool('act', {
+      tabId: 10,
+      kind: 'upload',
+      engine: 'l2',
+      locator: { css: 'input.shadow-cover-file' },
+      files: [coverFile],
+    })) as { ok: boolean; engineUsed: string };
+    expect(shadowUploadRes.ok).toBe(true);
+    expect(shadowUploadRes.engineUsed).toBe('l2');
+    const shadowSetFiles = cdpCalls.find(
+      (c) => c.method === 'DOM.setFileInputFiles' && c.params.nodeId === 555,
+    );
+    expect(shadowSetFiles?.params.files).toEqual([canonicalCoverFile]);
+    expect(shadowCoverInput.hasAttribute('data-brem-l2-id')).toBe(false);
+
+    // 2b. L2 CDP pierced upload also succeeds via backendNodeId when pierced DOM node has nodeId === 0!
+    const backendShadowRes = (await hub.callTool('act', {
+      tabId: 10,
+      kind: 'upload',
+      engine: 'l2',
+      locator: { css: 'input.backend-shadow-file' },
+      files: [coverFile],
+    })) as { ok: boolean; engineUsed: string };
+    expect(backendShadowRes.ok).toBe(true);
+    expect(backendShadowRes.engineUsed).toBe('l2');
+    const backendSetFiles = cdpCalls.find(
+      (c) => c.method === 'DOM.setFileInputFiles' && c.params.backendNodeId === 777,
+    );
+    expect(backendSetFiles?.params.files).toEqual([canonicalCoverFile]);
+    expect(backendShadowInput.hasAttribute('data-brem-l2-id')).toBe(false);
+
+    // 3. Direct L2 act upload targeting a visible non-file button fails cleanly before DOM.setFileInputFiles!
+    const setFilesBefore = cdpCalls.filter((c) => c.method === 'DOM.setFileInputFiles').length;
+    await expect(
+      hub.callTool('act', {
+        tabId: 10,
+        kind: 'upload',
+        engine: 'l2',
+        locator: { css: '#cover-done-btn' },
+        files: [coverFile],
+      }),
+    ).rejects.toThrow(/must be `<input type="file">`/i);
+    expect(cdpCalls.filter((c) => c.method === 'DOM.setFileInputFiles').length).toBe(setFilesBefore);
+
+    await coordinator.dispose();
+  });
+
+  it('auto-prefers L2 CDP for file uploads (act & flow), falls back to L1 on disabled/restricted CDP, and respects strict l1/l2 modes', async () => {
+    const { realpathSync, writeFileSync } = await import('node:fs');
+    const sizedHome = mkdtempSync(join(tmpdir(), 'brem-coord-upload-auto-'));
+    const sizedHub = createHubServer({
+      homeDir: sizedHome,
+      port: 0,
+      uploadMaxInlineBytes: 16,
+      uploadMaxTotalInlineBytes: 24,
+    });
+    await sizedHub.start();
+
+    const smallCover = join(sizedHome, 'cover.png');
+    const largeVideo = join(sizedHome, 'douyin-main.mp4');
+    writeFileSync(smallCover, 'png-bytes'); // 9 bytes (<= 16)
+    writeFileSync(largeVideo, '0123456789abcdef0123456789abcdef'); // 32 bytes (> 16)
+    const canonicalCover = realpathSync(smallCover);
+    const canonicalVideo = realpathSync(largeVideo);
+
+    topWin.happyDOM.setURL('https://creator.douyin.example/creator-micro/content/upload');
+    topWin.document.title = '发布视频';
+    topWin.document.body.innerHTML = `
+      <main>
+        <input id="video-input" type="file" accept="video/*" style="display: none" />
+        <input id="cover-input" type="file" accept="image/*" style="display: none" />
+        <button id="plain-btn" type="button">发布</button>
+      </main>
+    `;
+    subFrameWin.document.body.innerHTML = `
+      <input id="oopif-file" type="file" accept="image/*" style="display: none" />
+    `;
+
+    const videoInput = topWin.document.getElementById('video-input') as HTMLInputElement;
+    const coverInput = topWin.document.getElementById('cover-input') as HTMLInputElement;
+    const oopifInput = subFrameWin.document.getElementById('oopif-file') as HTMLInputElement;
+
+    let videoL1Events = 0;
+    let videoL1Name = '';
+    videoInput.addEventListener('change', () => {
+      videoL1Events++;
+      videoL1Name = videoInput.files?.[0]?.name ?? '';
+    });
+
+    let coverL1Events = 0;
+    let coverL1Name = '';
+    coverInput.addEventListener('change', () => {
+      coverL1Events++;
+      coverL1Name = coverInput.files?.[0]?.name ?? '';
+    });
+
+    let oopifL1Name = '';
+    oopifInput.addEventListener('change', () => {
+      oopifL1Name = oopifInput.files?.[0]?.name ?? '';
+    });
+
+    const storageData: Record<string, unknown> = {
+      brem_settings_v1: {
+        profileId: 'Profile-autol2',
+        label: 'auto-l2-upload',
+        pairingToken: 'tok_autol2',
+        paired: true,
+        hubHost: '127.0.0.1',
+        hubPort: sizedHub.port,
+        blocklist: [],
+        autoMuteBackground: true,
+        enableTabGrouping: false,
+        enableL2Cdp: true,
+      },
+    };
+
+    const tabs = [
+      {
+        id: 10,
+        windowId: 1,
+        index: 0,
+        title: '发布视频',
+        url: 'https://creator.douyin.example/creator-micro/content/upload',
+        active: true,
+        status: 'complete',
+        mutedInfo: { muted: false },
+        groupId: -1,
+      },
+    ];
+
+    let uiListener:
+      | ((msg: unknown, sender: unknown, sendResponse: (res: unknown) => void) => boolean)
+      | null = null;
+    const sendUi = (msg: Record<string, unknown>) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        uiListener!(msg, {}, (res) => resolve(res as Record<string, unknown>));
+      });
+
+    let attachCalls = 0;
+    let attachFailure: Error | null = null;
+    let setFilesFailure: Error | null = null;
+    let onDetachListener: ((source: { tabId?: number }, reason: string) => void) | null = null;
+    const cdpCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const prepareL2Payloads: Array<Record<string, unknown>> = [];
+    let frameProbeCalls = 0;
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (globalThis as any).chrome = {
+      runtime: {
+        getURL: () => 'chrome-extension://coordtestext1234/',
+        getManifest: () => ({ permissions: ['tabs', 'scripting', 'storage', 'debugger'] }),
+        onMessage: {
+          addListener: (fn: typeof uiListener) => {
+            uiListener = fn;
+          },
+        },
+        sendMessage: async () => undefined,
+      },
+      alarms: { create: () => undefined, onAlarm: { addListener: () => undefined } },
+      permissions: { contains: async () => true },
+      storage: {
+        local: {
+          get: async (k: string) => ({ [k]: storageData[k] }),
+          set: async (obj: Record<string, unknown>) => Object.assign(storageData, obj),
+        },
+      },
+      webRequest: {
+        onBeforeRequest: { addListener: () => undefined },
+        onCompleted: { addListener: () => undefined },
+        onErrorOccurred: { addListener: () => undefined },
+      },
+      tabs: {
+        query: async () => tabs,
+        get: async () => tabs[0],
+        update: async () => tabs[0],
+        onCreated: { addListener: () => undefined },
+        onActivated: { addListener: () => undefined },
+        onRemoved: { addListener: () => undefined },
+        onUpdated: { addListener: () => undefined, removeListener: () => undefined },
+        sendMessage: async (_tabId: number, req: ContentScriptRequest, opts?: { frameId?: number }) => {
+          if (req.type === 'brem:prepare_l2') {
+            prepareL2Payloads.push(req.args as unknown as Record<string, unknown>);
+          }
+          if (req.type === 'brem:emit_frame_probe' || req.type === 'brem:read_frame_probe') {
+            frameProbeCalls++;
+          }
+          const doc = (opts?.frameId === 2 ? subFrameWin.document : topWin.document) as unknown as Document;
+          return handleContentRequest(doc, req);
+        },
+      },
+      scripting: {
+        executeScript: async () => [
+          { frameId: 0, result: tabs[0]!.url },
+          { frameId: 2, result: 'https://upload-widget.other-origin.example/frame' },
+        ],
+      },
+      debugger: {
+        onDetach: {
+          addListener: (fn: (source: { tabId?: number }, reason: string) => void) => {
+            onDetachListener = fn;
+          },
+        },
+        attach: async () => {
+          attachCalls++;
+          if (attachFailure) {
+            throw attachFailure;
+          }
+        },
+        detach: async () => undefined,
+        sendCommand: async (_target: unknown, method: string, params: Record<string, unknown>) => {
+          cdpCalls.push({ method, params });
+          if (method === 'DOM.getDocument') {
+            return { root: { nodeId: 1 } };
+          }
+          if (method === 'DOM.querySelector') {
+            const sel = String(params.selector || '');
+            const matched = topWin.document.querySelector(sel);
+            if (matched === videoInput) return { nodeId: 101 };
+            if (matched === coverInput) return { nodeId: 202 };
+            return { nodeId: 0 };
+          }
+          if (method === 'DOM.setFileInputFiles' && setFilesFailure) {
+            throw setFilesFailure;
+          }
+          return {};
+        },
+      },
+    };
+
+    const coordinator = new ExtensionBackgroundCoordinator();
+    try {
+      await coordinator.init();
+      await new Promise((r) => setTimeout(r, 60));
+      await sendUi({ type: 'ui:pair_approve' });
+
+      // 1. Default (omitted engine) + enableL2Cdp=true -> automatically prefers L2 CDP!
+      //    Also verifies `brem:prepare_l2` strips `uploadedFiles` so base64 isn't redundantly sent to content script.
+      const defaultAutoRes = (await sizedHub.callTool('act', {
+        tabId: 10,
+        kind: 'upload',
+        locator: { css: '#cover-input' },
+        files: [smallCover],
+      })) as { ok: boolean; engineUsed: string };
+      expect(defaultAutoRes.ok).toBe(true);
+      expect(defaultAutoRes.engineUsed).toBe('l2');
+      expect(coverL1Events).toBe(0);
+      expect(coverInput.hasAttribute('data-brem-l2-id')).toBe(false);
+      expect(prepareL2Payloads.at(-1)?.uploadedFiles).toBeUndefined();
+      expect(cdpCalls.at(-1)).toMatchObject({
+        method: 'DOM.setFileInputFiles',
+        params: { nodeId: 202, files: [canonicalCover] },
+      });
+
+      // 2. Explicit engine="auto" + large video (> L1 inline cap) + enableL2Cdp=true -> succeeds via L2 CDP without hitting L1 cap!
+      const largeAutoRes = (await sizedHub.callTool('act', {
+        tabId: 10,
+        kind: 'upload',
+        engine: 'auto',
+        locator: { css: '#video-input' },
+        files: [largeVideo],
+      })) as { ok: boolean; engineUsed: string };
+      expect(largeAutoRes.ok).toBe(true);
+      expect(largeAutoRes.engineUsed).toBe('l2');
+      expect(videoL1Events).toBe(0);
+      expect(videoInput.hasAttribute('data-brem-l2-id')).toBe(false);
+      expect(cdpCalls.at(-1)).toMatchObject({
+        method: 'DOM.setFileInputFiles',
+        params: { nodeId: 101, files: [canonicalVideo] },
+      });
+
+      // 3. Explicit engine="l1" + enableL2Cdp=true -> strictly stays on L1 (zero new CDP calls!)
+      const cdpBeforeStrictL1 = cdpCalls.length;
+      const strictL1Res = (await sizedHub.callTool('act', {
+        tabId: 10,
+        kind: 'upload',
+        engine: 'l1',
+        locator: { css: '#cover-input' },
+        files: [smallCover],
+      })) as { ok: boolean; engineUsed: string };
+      expect(strictL1Res.ok).toBe(true);
+      expect(strictL1Res.engineUsed).toBe('l1');
+      expect(cdpCalls.length).toBe(cdpBeforeStrictL1);
+      expect(coverL1Events).toBe(1);
+      expect(coverL1Name).toBe('cover.png');
+
+      // 4. Non-upload act (click) with omitted engine + enableL2Cdp=true -> STILL strictly L1 (zero new CDP calls!)
+      const cdpBeforeClick = cdpCalls.length;
+      const clickRes = (await sizedHub.callTool('act', {
+        tabId: 10,
+        kind: 'click',
+        locator: { css: '#plain-btn' },
+      })) as { ok: boolean; engineUsed: string };
+      expect(clickRes.ok).toBe(true);
+      expect(clickRes.engineUsed).toBe('l1');
+      expect(cdpCalls.length).toBe(cdpBeforeClick);
+
+      // 5. Missing/non-matching locator, non-file element, AND omitted ref+locator in auto/l2/l1 -> fail cleanly BEFORE CDP attach (never masked!)
+      const cdpBeforeMissing = cdpCalls.length;
+      const attachBeforeMissing = attachCalls;
+      await expect(
+        sizedHub.callTool('act', {
+          tabId: 10,
+          kind: 'upload',
+          engine: 'auto',
+          locator: { css: '#does-not-exist' },
+          files: [smallCover],
+        }),
+      ).rejects.toThrow(/matched locator/i);
+      await expect(
+        sizedHub.callTool('act', {
+          tabId: 10,
+          kind: 'upload',
+          engine: 'auto',
+          locator: { css: '#plain-btn' },
+          files: [smallCover],
+        }),
+      ).rejects.toThrow(/must be `<input type="file">`/i);
+      for (const eng of [undefined, 'auto', 'l1', 'l2'] as const) {
+        await expect(
+          sizedHub.callTool('act', {
+            tabId: 10,
+            kind: 'upload',
+            ...(eng ? { engine: eng } : {}),
+            files: [smallCover],
+          }),
+        ).rejects.toThrow(/requires either `ref`.*or `locator`/i);
+      }
+      expect(cdpCalls.length).toBe(cdpBeforeMissing);
+      expect(attachCalls).toBe(attachBeforeMissing);
+
+      // 6. CDP attach failure in engine="auto" (e.g. DevTools detached session & another debugger is attached) -> cleans up data-brem-l2-id & falls back to L1!
+      onDetachListener?.({ tabId: 10 }, 'replaced_with_devtools');
+      attachFailure = new Error('Another debugger is already attached to the tab with id: 10.');
+      const fallbackAttachRes = (await sizedHub.callTool('act', {
+        tabId: 10,
+        kind: 'upload',
+        engine: 'auto',
+        locator: { css: '#cover-input' },
+        files: [smallCover],
+      })) as { ok: boolean; engineUsed: string };
+      expect(fallbackAttachRes.ok).toBe(true);
+      expect(fallbackAttachRes.engineUsed).toBe('l1');
+      expect(coverL1Events).toBe(2);
+      expect(coverInput.hasAttribute('data-brem-l2-id')).toBe(false);
+
+      // 6a. Same attach failure inside a `flow` upload step (engine="auto") -> falls back cleanly to L1 AND logs 'l1' telemetry (NOT 'l2')!
+      const fallbackFlowRes = (await sizedHub.callTool('flow', {
+        tabId: 10,
+        steps: [
+          { op: 'act', kind: 'upload', engine: 'auto', locator: { css: '#cover-input' }, files: [smallCover] },
+        ],
+        finalSnapshot: false,
+      })) as { ok: boolean; steps: Array<{ engineUsed?: string }> };
+      expect(fallbackFlowRes.ok).toBe(true);
+      expect(fallbackFlowRes.steps[0]?.engineUsed).toBe('l1');
+      expect(coverL1Events).toBe(3);
+      const uiAfterFallbackFlow = await coordinator.getUiState();
+      expect(uiAfterFallbackFlow.logs[0]?.tool).toBe('flow');
+      expect(uiAfterFallbackFlow.logs[0]?.engine).toBe('l1');
+
+      // 6b. Same attach failure on a LARGE video (no uploadedFiles available) -> surfaces real CDP attach error cleanly!
+      await expect(
+        sizedHub.callTool('act', {
+          tabId: 10,
+          kind: 'upload',
+          engine: 'auto',
+          locator: { css: '#video-input' },
+          files: [largeVideo],
+        }),
+      ).rejects.toThrow(/Another debugger is already attached/i);
+      expect(videoInput.hasAttribute('data-brem-l2-id')).toBe(false);
+
+      // 6c. Same attach failure with strict engine="l2" -> MUST NOT downgrade to L1!
+      await expect(
+        sizedHub.callTool('act', {
+          tabId: 10,
+          kind: 'upload',
+          engine: 'l2',
+          locator: { css: '#cover-input' },
+          files: [smallCover],
+        }),
+      ).rejects.toThrow(/Another debugger is already attached/i);
+      expect(coverL1Events).toBe(3);
+
+      // 6d. Dead-target attach error ("No target with given id") MUST NOT attempt L1 fallback!
+      attachFailure = new Error('No target with given id');
+      await expect(
+        sizedHub.callTool('act', {
+          tabId: 10,
+          kind: 'upload',
+          engine: 'auto',
+          locator: { css: '#cover-input' },
+          files: [smallCover],
+        }),
+      ).rejects.toThrow(/No target with given id/i);
+      expect(coverL1Events).toBe(3);
+      attachFailure = null;
+
+      // 7. CDP restriction during DOM.setFileInputFiles in engine="auto" -> falls back to L1!
+      setFilesFailure = new Error('Not allowed: restricted target');
+      const fallbackSetFilesRes = (await sizedHub.callTool('act', {
+        tabId: 10,
+        kind: 'upload',
+        engine: 'auto',
+        locator: { css: '#cover-input' },
+        files: [smallCover],
+      })) as { ok: boolean; engineUsed: string };
+      expect(fallbackSetFilesRes.ok).toBe(true);
+      expect(fallbackSetFilesRes.engineUsed).toBe('l1');
+      expect(coverL1Events).toBe(4);
+      expect(coverInput.hasAttribute('data-brem-l2-id')).toBe(false);
+      setFilesFailure = null;
+
+      // 8. Cross-origin OOPIF upload (`@f2:e1`) with engine="auto": skips unnecessary coordinate frame probe,
+      //    and since top-level CDP cannot pierce OOPIF -> falls back cleanly to L1 in frameId=2!
+      const oopifSnap = (await handleContentRequest(subFrameWin.document as unknown as Document, {
+        type: 'brem:snapshot',
+        frameId: 2,
+        tabId: 10,
+        args: { mode: 'interactive', scope: 'all', limit: 20, depth: 10, includeFrames: false },
+      })) as { tree: string };
+      expect(oopifSnap.tree).toContain('@f2:e1');
+      const probesBeforeOopif = frameProbeCalls;
+      const oopifRes = (await sizedHub.callTool('act', {
+        tabId: 10,
+        kind: 'upload',
+        ref: '@f2:e1',
+        files: [smallCover],
+      })) as { ok: boolean; engineUsed: string };
+      expect(oopifRes.ok).toBe(true);
+      expect(oopifRes.engineUsed).toBe('l1');
+      expect(oopifL1Name).toBe('cover.png');
+      expect(oopifInput.hasAttribute('data-brem-l2-id')).toBe(false);
+      expect(frameProbeCalls).toBe(probesBeforeOopif);
+
+      // 9. `flow` with upload steps when L2 is enabled: default/auto uses L2 (including large video!), strict l1 uses L1!
+      const flowL2Res = (await sizedHub.callTool('flow', {
+        tabId: 10,
+        steps: [
+          { op: 'act', kind: 'upload', locator: { css: '#video-input' }, files: [largeVideo] },
+          { op: 'act', kind: 'upload', engine: 'auto', locator: { css: '#cover-input' }, files: [smallCover] },
+          { op: 'act', kind: 'upload', engine: 'l1', locator: { css: '#cover-input' }, files: [smallCover] },
+        ],
+        finalSnapshot: false,
+      })) as {
+        ok: boolean;
+        completedSteps: number;
+        steps: Array<{ op: string; kind?: string; engineUsed?: string }>;
+      };
+      expect(flowL2Res.ok).toBe(true);
+      expect(flowL2Res.completedSteps).toBe(3);
+      expect(flowL2Res.steps[0]?.engineUsed).toBe('l2');
+      expect(flowL2Res.steps[1]?.engineUsed).toBe('l2');
+      expect(flowL2Res.steps[2]?.engineUsed).toBe('l1');
+      expect(coverL1Events).toBe(5);
+      const uiAfterL2Flow = await coordinator.getUiState();
+      expect(uiAfterL2Flow.logs[0]?.tool).toBe('flow');
+      expect(uiAfterL2Flow.logs[0]?.engine).toBe('l2');
+
+      // 10. Toggle L2 CDP OFF via UI -> syncs cdpAvailable=false to Hub -> auto uploads use L1 & strict l2 throws!
+      await sendUi({ type: 'ui:update_settings', patch: { enableL2Cdp: false } });
+      await new Promise((r) => setTimeout(r, 40));
+
+      const attachBeforeDisabled = attachCalls;
+      const cdpBeforeDisabled = cdpCalls.length;
+
+      // 10a. act upload with omitted engine & engine="auto" -> falls back to L1!
+      const disabledDefaultRes = (await sizedHub.callTool('act', {
+        tabId: 10,
+        kind: 'upload',
+        locator: { css: '#cover-input' },
+        files: [smallCover],
+      })) as { ok: boolean; engineUsed: string };
+      expect(disabledDefaultRes.ok).toBe(true);
+      expect(disabledDefaultRes.engineUsed).toBe('l1');
+      expect(coverL1Events).toBe(6);
+
+      const disabledAutoRes = (await sizedHub.callTool('act', {
+        tabId: 10,
+        kind: 'upload',
+        engine: 'auto',
+        locator: { css: '#cover-input' },
+        files: [smallCover],
+      })) as { ok: boolean; engineUsed: string };
+      expect(disabledAutoRes.ok).toBe(true);
+      expect(disabledAutoRes.engineUsed).toBe('l1');
+      expect(coverL1Events).toBe(7);
+
+      // 10b. flow upload with omitted engine -> uses L1!
+      const flowL1Res = (await sizedHub.callTool('flow', {
+        tabId: 10,
+        steps: [{ op: 'act', kind: 'upload', locator: { css: '#cover-input' }, files: [smallCover] }],
+        finalSnapshot: false,
+      })) as {
+        ok: boolean;
+        steps: Array<{ engineUsed?: string }>;
+      };
+      expect(flowL1Res.ok).toBe(true);
+      expect(flowL1Res.steps[0]?.engineUsed).toBe('l1');
+      expect(coverL1Events).toBe(8);
+
+      // 10c. strict engine="l2" when L2 is disabled -> throws clear error (no silent downgrade to L1!)
+      await expect(
+        sizedHub.callTool('act', {
+          tabId: 10,
+          kind: 'upload',
+          engine: 'l2',
+          locator: { css: '#cover-input' },
+          files: [smallCover],
+        }),
+      ).rejects.toThrow(/L2 CDP engine is unavailable/i);
+      const flowStrictL2Fail = (await sizedHub.callTool('flow', {
+        tabId: 10,
+        steps: [
+          { op: 'act', kind: 'upload', engine: 'l2', locator: { css: '#cover-input' }, files: [smallCover] },
+        ],
+        finalSnapshot: false,
+      })) as { ok: boolean; error?: string };
+      expect(flowStrictL2Fail.ok).toBe(false);
+      expect(flowStrictL2Fail.error).toMatch(/L2 CDP engine is unavailable/i);
+
+      // Zero debugger attach / CDP commands occurred while L2 was disabled!
+      expect(attachCalls).toBe(attachBeforeDisabled);
+      expect(cdpCalls.length).toBe(cdpBeforeDisabled);
+      expect(coverL1Events).toBe(8);
+      expect(videoL1Name).toBe('');
+    } finally {
+      await coordinator.dispose();
+      await sizedHub.stop();
+      rmSync(sizedHome, { recursive: true, force: true });
+    }
+  });
 });

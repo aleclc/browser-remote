@@ -7,8 +7,8 @@ Designed from the ground up to eliminate multi-round LLM overhead, persistent ye
 - **Sub-10ms Local Execution**: Zero-reflow landmark snapshots (`el.checkVisibility()`) + synchronous L1 DOM action dispatch (no background-tab `requestAnimationFrame` freeze).
 - **50% Fewer LLM Turns**: Every `navigate` returns an instant landmark snapshot, every `act` (`click`, `fill`, `select`, `press`) returns an automatic `MutationObserver` **Incremental DOM Diff**, and `flow` pipelines multi-step workflows in 1 round-trip. Zero mandatory `say` lock!
 - **Dual-Engine Chrome / Chromium Architecture**:
-  - **L1 Fast DOM Engine (Default)**: Pure DOM + `MAIN` world `chrome.scripting.executeScript` + cross-origin `all_frames` `@f2:e8` refs + `DataTransfer` local file uploads. Zero debugger banner.
-  - **L2 On-Demand CDP Engine (Optional)**: Attaches `chrome.debugger` only on demand (`--engine l2`) for strict `event.isTrusted === true` controls, full-page screenshots, or silent background-tab screenshots, then auto-detaches when idle.
+  - **L1 Fast DOM Engine (Default)**: Pure DOM + `MAIN` world `chrome.scripting.executeScript` + cross-origin `all_frames` `@f2:e8` refs + `DataTransfer` local file upload fallback. Zero debugger banner during normal interactions.
+  - **L2 On-Demand CDP Engine (Enabled by default, toggleable)**: Attaches `chrome.debugger` only on demand for file uploads (`engine: "auto"` prefers L2 `DOM.setFileInputFiles` for native `isTrusted: true` events & large files, with automatic L1 fallback when L2 is disabled or unavailable), strict-CSP `eval`, background/full-page screenshots, or explicit `--engine l2` actions, then auto-detaches when idle.
 - **Singleton Hub + Per-Tab Parallelism**: One shared local Hub (`127.0.0.1:19820` + Unix Socket `~/.browser-remote/hub.sock`) serves CLI, multiple MCP clients, and HTTP/WS scripts simultaneously with **per-tab Readers/Writer locks**.
 
 ---

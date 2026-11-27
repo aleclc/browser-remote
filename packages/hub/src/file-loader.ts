@@ -47,6 +47,14 @@ const MIME_BY_EXT: Record<string, string> = {
   '.gif': 'image/gif',
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.m4v': 'video/x-m4v',
+  '.avi': 'video/x-msvideo',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
   '.zip': 'application/zip',
   '.doc': 'application/msword',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -175,6 +183,13 @@ export interface UploadFileLoaderOptions {
   maxTotalInlineBytes?: number;
   /** Whether to hydrate inline base64 bytes (set false for L2 CDP uploads that use resolvedPaths directly). */
   includeInlineBytes?: boolean;
+  /**
+   * When true (used for `engine: "auto"` when L2 CDP is available), skip inline base64 hydration
+   * cleanly (returning `uploadedFiles: []` instead of partial payloads or throwing) if any file
+   * exceeds `maxInlineBytesPerFile` or the combined batch exceeds `maxTotalInlineBytes`.
+   * Security path/symlink/UF_HIDDEN/regular-file checks still run unconditionally on every file.
+   */
+  allowSkipInlineOnLimit?: boolean;
 }
 
 interface InternalValidationOptions extends UploadFileLoaderOptions {
@@ -680,7 +695,19 @@ export function inferMimeType(filePath: string): string {
   return MIME_BY_EXT[ext] ?? 'application/octet-stream';
 }
 
-function readFdBounded(fd: number, maxBytes: number): Buffer {
+export function readFdBounded(
+  fd: number,
+  maxBytes: number,
+  returnNullOnOverflow = false,
+): Buffer | null {
+  if (maxBytes < 0) {
+    if (returnNullOnOverflow) {
+      return null;
+    }
+    throw createUploadBlockedError(
+      `Upload blocked: inline file size exceeded limit during read (${maxBytes} bytes).`,
+    );
+  }
   const chunks: Buffer[] = [];
   let total = 0;
   const chunkSize = Math.min(Math.max(maxBytes + 1, 1), 256 * 1024);
@@ -691,6 +718,9 @@ function readFdBounded(fd: number, maxBytes: number): Buffer {
     if (bytesRead === 0) break;
     total += bytesRead;
     if (total > maxBytes) {
+      if (returnNullOnOverflow) {
+        return null;
+      }
       throw createUploadBlockedError(
         `Upload blocked: inline file size exceeded limit during read (${maxBytes} bytes).`,
       );
@@ -792,6 +822,7 @@ export function loadLocalFilesForUpload(
   const maxInlineBytesPerFile = options?.maxInlineBytesPerFile ?? MAX_INLINE_UPLOAD_BYTES;
   const maxTotalInlineBytes = options?.maxTotalInlineBytes ?? MAX_TOTAL_INLINE_UPLOAD_BYTES;
   const includeInlineBytes = options?.includeInlineBytes ?? true;
+  const allowSkipInlineOnLimit = options?.allowSkipInlineOnLimit ?? false;
   const allowedRoots = parseConfiguredAllowedRoots(options, userHome, platform);
   const homeVariants = expandPathVariants(userHome, userHome, platform);
 
@@ -804,9 +835,9 @@ export function loadLocalFilesForUpload(
     );
   }
 
-  const resolvedPaths: string[] = [];
-  const uploadedFiles: UploadedFilePayload[] = [];
-  let totalInlineBytes = 0;
+  const validatedEntries: Array<{ absPath: string; realPath: string; preSize: number }> = [];
+  let preTotalSize = 0;
+  let allPreWithinPerFile = true;
 
   for (const rawPath of files) {
     // 1. Validate lexical path BEFORE touching the filesystem (prevents existence oracle
@@ -862,12 +893,29 @@ export function loadLocalFilesForUpload(
       throw new Error(`Upload path is not a regular file: ${realPath}`);
     }
 
-    // 5. Open with O_NOFOLLOW + O_NONBLOCK to close TOCTOU symlink/FIFO races, then fstat + bounded read from fd
-    const openFlags =
-      constants.O_RDONLY |
-      (constants.O_NOFOLLOW ?? 0) |
-      (platform !== 'win32' ? (constants.O_NONBLOCK ?? 0) : 0);
+    if (preStats.size > maxInlineBytesPerFile) {
+      allPreWithinPerFile = false;
+    }
+    preTotalSize += preStats.size;
+    validatedEntries.push({ absPath, realPath, preSize: preStats.size });
+  }
 
+  const resolvedPaths: string[] = [];
+  const uploadedFiles: UploadedFilePayload[] = [];
+  let totalInlineBytes = 0;
+  let shouldHydrateInline =
+    includeInlineBytes &&
+    allPreWithinPerFile &&
+    (!allowSkipInlineOnLimit || preTotalSize <= maxTotalInlineBytes);
+
+  // 5. Open each validated file with O_NOFOLLOW + O_NONBLOCK to close TOCTOU symlink/FIFO races,
+  //    then fstat + bounded read from fd
+  const openFlags =
+    constants.O_RDONLY |
+    (constants.O_NOFOLLOW ?? 0) |
+    (platform !== 'win32' ? (constants.O_NONBLOCK ?? 0) : 0);
+
+  for (const { absPath, realPath } of validatedEntries) {
     let fd: number | null = null;
     try {
       try {
@@ -897,21 +945,55 @@ export function loadLocalFilesForUpload(
 
       resolvedPaths.push(realPath);
 
-      if (includeInlineBytes && stats.size <= maxInlineBytesPerFile) {
-        if (totalInlineBytes + stats.size > maxTotalInlineBytes) {
-          throw createUploadBlockedError(
-            `Upload blocked: combined inline file size exceeds limit (${maxTotalInlineBytes} bytes).`,
+      if (shouldHydrateInline) {
+        if (allowSkipInlineOnLimit) {
+          if (
+            stats.size > maxInlineBytesPerFile ||
+            totalInlineBytes + stats.size > maxTotalInlineBytes
+          ) {
+            shouldHydrateInline = false;
+            uploadedFiles.length = 0;
+          } else {
+            const remainingBudget = Math.min(
+              maxInlineBytesPerFile,
+              maxTotalInlineBytes - totalInlineBytes,
+            );
+            const bytes = readFdBounded(fd, remainingBudget, true);
+            if (bytes === null) {
+              shouldHydrateInline = false;
+              uploadedFiles.length = 0;
+            } else {
+              totalInlineBytes += bytes.length;
+              uploadedFiles.push({
+                name: basename(realPath),
+                mimeType: inferMimeType(realPath),
+                base64: bytes.toString('base64'),
+                size: bytes.length,
+              });
+            }
+          }
+        } else if (stats.size > maxInlineBytesPerFile) {
+          shouldHydrateInline = false;
+          uploadedFiles.length = 0;
+        } else {
+          if (totalInlineBytes + stats.size > maxTotalInlineBytes) {
+            throw createUploadBlockedError(
+              `Upload blocked: combined inline file size exceeds limit (${maxTotalInlineBytes} bytes).`,
+            );
+          }
+          const remainingBudget = Math.min(
+            maxInlineBytesPerFile,
+            maxTotalInlineBytes - totalInlineBytes,
           );
+          const bytes = readFdBounded(fd, remainingBudget)!;
+          totalInlineBytes += bytes.length;
+          uploadedFiles.push({
+            name: basename(realPath),
+            mimeType: inferMimeType(realPath),
+            base64: bytes.toString('base64'),
+            size: bytes.length,
+          });
         }
-        const remainingBudget = Math.min(maxInlineBytesPerFile, maxTotalInlineBytes - totalInlineBytes);
-        const bytes = readFdBounded(fd, remainingBudget);
-        totalInlineBytes += bytes.length;
-        uploadedFiles.push({
-          name: basename(realPath),
-          mimeType: inferMimeType(realPath),
-          base64: bytes.toString('base64'),
-          size: bytes.length,
-        });
       }
     } finally {
       if (fd !== null) {

@@ -8,6 +8,7 @@ import {
   assignElementRef,
   getElementByRef,
   getOrCreateRefStore,
+  isFileInputElement,
   resolveElementByLocator,
 } from './snapshot.js';
 
@@ -59,11 +60,16 @@ export function resolveTargetElement(
   input: L1ActInput,
 ): { el: Element; ref: string } {
   const frameId = input.frameId ?? 0;
+  const locatorOptions =
+    input.kind === 'upload'
+      ? { includeHiddenFileInputs: true, preferFileInputs: true }
+      : { includeHiddenFileInputs: false, preferFileInputs: false };
+
   if (input.ref) {
     const el = getElementByRef(doc, input.ref, frameId);
     if (!el) {
       if (input.locator) {
-        const byLocator = resolveElementByLocator(doc, input.locator, frameId);
+        const byLocator = resolveElementByLocator(doc, input.locator, frameId, locatorOptions);
         if (byLocator) return byLocator;
       }
       throw new Error(
@@ -75,10 +81,12 @@ export function resolveTargetElement(
   }
 
   if (input.locator) {
-    const resolved = resolveElementByLocator(doc, input.locator, frameId);
+    const resolved = resolveElementByLocator(doc, input.locator, frameId, locatorOptions);
     if (!resolved) {
       throw new Error(
-        `No visible element matched locator: ${JSON.stringify(input.locator)}`,
+        input.kind === 'upload'
+          ? `No file input or visible element matched locator: ${JSON.stringify(input.locator)}`
+          : `No visible element matched locator: ${JSON.stringify(input.locator)}`,
       );
     }
     return resolved;
@@ -944,10 +952,7 @@ function uploadFilesToInput(
   win: DomWindow,
   uploadedFiles: UploadedFilePayload[],
 ): void {
-  if (
-    el.tagName.toLowerCase() !== 'input' ||
-    (el.getAttribute('type') || '').toLowerCase() !== 'file'
-  ) {
+  if (!isFileInputElement(el)) {
     throw new Error('Target element for `upload` must be `<input type="file">`.');
   }
   if (!uploadedFiles || uploadedFiles.length === 0) {
@@ -955,6 +960,7 @@ function uploadFilesToInput(
   }
 
   const input = el as HTMLInputElement;
+  const prevValue = input.value;
   const DataTransferCtor =
     (win as Window & { DataTransfer?: typeof DataTransfer }).DataTransfer ??
     globalThis.DataTransfer;
@@ -978,6 +984,21 @@ function uploadFilesToInput(
       value: dt.files,
       configurable: true,
     });
+  }
+
+  // Invalidate React 16-19 internal _valueTracker so synthetic onChange fires reliably
+  // (including Semi Design / Ant Design upload components & same-filename re-uploads).
+  const tracker = (
+    input as HTMLInputElement & { _valueTracker?: { setValue: (v: string) => void } }
+  )._valueTracker;
+  if (tracker && typeof tracker.setValue === 'function') {
+    tracker.setValue(
+      prevValue === input.value
+        ? input.value === ''
+          ? '__brem_file_change__'
+          : ''
+        : prevValue,
+    );
   }
 
   input.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
@@ -1254,7 +1275,8 @@ export function executeL1Action(doc: Document, input: L1ActInput): L1ActOutput {
   const { el, ref } = resolveTargetElement(doc, input);
   const elDoc = el.ownerDocument ?? doc;
   const elWin = (elDoc.defaultView ?? win) as DomWindow;
-  const rect = scrollAndMeasureElement(el);
+  const rect =
+    input.kind === 'upload' ? measureElementCenter(el) : scrollAndMeasureElement(el);
   const frameId = input.frameId ?? 0;
   let navigationExpected = false;
 

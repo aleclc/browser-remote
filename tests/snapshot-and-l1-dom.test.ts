@@ -5,10 +5,12 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   collectDocumentSnapshot,
   getElementByRef,
+  isElementVisibleFast,
   resetRefStore,
   resolveElementByLocator,
 } from '../packages/extension/src/core/snapshot.js';
 import { executeL1Action } from '../packages/extension/src/core/l1-engine.js';
+import { handleContentRequest } from '../packages/extension/src/core/content-handler.js';
 import { runWithAutoDiff } from '../packages/extension/src/core/diff-observer.js';
 import {
   captureVisibleTabCompressed,
@@ -926,9 +928,16 @@ describe('Zero-Reflow Snapshot, L1 DOM Engine & Incremental Auto-Diff', () => {
         '#btn-open-sidepanel',
       ) as HTMLButtonElement | null;
       expect(openSidePanelBtn).not.toBeNull();
-      openSidePanelBtn!.click();
-      // Must be invoked SYNCHRONOUSLY inside click handler (before any async yield) to preserve Chrome MV3 user gesture!
-      expect(openedSidePanelWindowId).toBe(42);
+      const origWindowClose = window.close.bind(window);
+      window.close = () => undefined;
+      try {
+        openSidePanelBtn!.click();
+        // Must be invoked SYNCHRONOUSLY inside click handler (before any async yield) to preserve Chrome MV3 user gesture!
+        expect(openedSidePanelWindowId).toBe(42);
+        await Promise.resolve();
+      } finally {
+        window.close = origWindowClose;
+      }
     } finally {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       delete (globalThis as any).chrome;
@@ -1001,6 +1010,602 @@ describe('Zero-Reflow Snapshot, L1 DOM Engine & Incremental Auto-Diff', () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       delete (globalThis as any).chrome;
     }
+  });
+
+  it('supports hidden <input type="file"> across Semi Design, Ant Design, Element UI, checkVisibility, Shadow DOM, snapshot, Auto-Diff, and L1/L2 prep while keeping non-upload visibility strict', async () => {
+    const sampleUploadPayload = [
+      {
+        name: 'cover.png',
+        mimeType: 'image/png',
+        base64: Buffer.from('fake-png-bytes').toString('base64'),
+        size: 14,
+      },
+    ];
+
+    // 1. Exact Douyin Creator Center Semi Design cover modal + main video input + Ant Design + Element UI + closed dialog
+    document.body.innerHTML = `
+      <main>
+        <div class="video-upload">
+          <input id="main-video-input" type="file" accept="video/*" />
+        </div>
+        <span class="ant-upload-wrapper">
+          <div class="ant-upload ant-upload-select">
+            <span class="ant-upload" role="button" tabindex="0">
+              <input id="ant-file-input" type="file" accept=".png,.jpg" style="display: none;" />
+              <button id="ant-btn" type="button">Ant Upload</button>
+            </span>
+          </div>
+        </span>
+        <div class="el-upload el-upload--text">
+          <button id="el-btn" type="button" class="el-button">Element Upload</button>
+          <input id="el-file-input" class="el-upload__input" name="avatar_file" type="file" />
+        </div>
+        <label id="label-wrap">
+          上传自定义封面
+          <input id="label-file-input" type="FILE" style="visibility: hidden; opacity: 0;" aria-hidden="true" hidden />
+        </label>
+        <div id="shadow-upload-host" style="opacity: 0"></div>
+        <button id="open-dynamic-modal" type="button">打开封面弹窗</button>
+      </main>
+      <div id="closed-modal" role="dialog" aria-modal="true" aria-label="Closed Modal" style="display: none">
+        <button id="closed-modal-btn">Hidden Modal Button</button>
+        <input id="closed-modal-file" type="file" accept="image/*" />
+      </div>
+      <div id="semi-cover-modal" class="semi-modal" role="dialog" aria-modal="true" aria-label="设置封面">
+        <div class="semi-modal-content">
+          <input id="cover-title" type="text" placeholder="封面标题" />
+          <div id="semi-wrapper" class="semi-upload upload-BvM5FF" style="opacity: 0">
+            <input
+              id="semi-cover-input"
+              type="file"
+              class="semi-upload-hidden-input"
+              accept="image/*"
+              style="display: none !important"
+            />
+            <div class="semi-upload-add">上传封面</div>
+          </div>
+          <button id="confirm-cover" type="button">完成</button>
+        </div>
+      </div>
+    `;
+
+    // Simulate real Chrome `checkVisibility()` returning false for stylesheet-hidden Element UI input
+    // and Semi Design opacity:0 wrapper + display:none input!
+    const elFileInput = document.getElementById('el-file-input') as HTMLInputElement & {
+      checkVisibility?: () => boolean;
+    };
+    elFileInput.checkVisibility = () => false;
+
+    const semiWrapper = document.getElementById('semi-wrapper') as HTMLElement & {
+      checkVisibility?: () => boolean;
+    };
+    const semiCoverInput = document.getElementById('semi-cover-input') as HTMLInputElement & {
+      checkVisibility?: () => boolean;
+    };
+    semiWrapper.checkVisibility = () => false;
+    semiCoverInput.checkVisibility = () => false;
+
+    // Attach an open Shadow DOM hidden file input inside an opacity: 0 host
+    const shadowHost = document.getElementById('shadow-upload-host')!;
+    const shadowRoot = shadowHost.attachShadow({ mode: 'open' });
+    shadowRoot.innerHTML = `<div class="inner-wrap" style="opacity: 0"><input id="shadow-file-input" class="shadow-hidden-file" type="file" accept="image/webp" style="display: none !important" /></div>`;
+    const shadowFileInput = shadowRoot.getElementById('shadow-file-input') as HTMLInputElement;
+
+    // `isElementVisibleFast` itself MUST stay strictly false for hidden elements
+    expect(isElementVisibleFast(semiWrapper)).toBe(false);
+    expect(isElementVisibleFast(semiCoverInput)).toBe(false);
+    expect(isElementVisibleFast(elFileInput)).toBe(false);
+    expect(isElementVisibleFast(document.getElementById('ant-file-input')!)).toBe(false);
+
+    // 2. Snapshot captures Semi Design (in Overlay), Ant Design, Element UI, label-wrapped uppercase FILE, and Shadow DOM file inputs,
+    //    while EXCLUDING closed-modal contents and hidden non-file `.semi-upload-add`!
+    const snap = collectDocumentSnapshot(document);
+    expect(snap.openModals).toEqual(['设置封面']);
+    expect(snap.result.tree).toContain('[Overlay / Dialog');
+    expect(snap.result.tree).not.toContain('Hidden Modal Button');
+    expect(snap.result.tree).not.toContain('上传封面'); // `.semi-upload-add` inside opacity:0 must stay hidden
+
+    const overlayFileItem = snap.items.find(
+      (i) => i.section === 'overlay' && i.role === 'fileinput' && i.name === 'image/*',
+    );
+    expect(overlayFileItem).toBeDefined();
+    expect(getElementByRef(document, overlayFileItem!.ref)).toBe(semiCoverInput);
+
+    const antFileItem = snap.items.find((i) => i.role === 'fileinput' && i.name === '.png,.jpg');
+    expect(antFileItem).toBeDefined();
+    const elFileItem = snap.items.find((i) => i.role === 'fileinput' && i.name === 'avatar_file');
+    expect(elFileItem).toBeDefined();
+    const labelFileItem = snap.items.find((i) => i.role === 'fileinput' && i.name === '上传自定义封面');
+    expect(labelFileItem).toBeDefined();
+    const shadowFileItem = snap.items.find((i) => i.role === 'fileinput' && i.name === 'image/webp');
+    expect(shadowFileItem).toBeDefined();
+    // Closed dialog's file input MUST NOT appear in snapshot
+    expect(snap.items.some((i) => getElementByRef(document, i.ref)?.id === 'closed-modal-file')).toBe(
+      false,
+    );
+
+    // 3. L1 upload succeeds via CSS locator, scoped CSS, broad input CSS (preferring file over text), role+text, label text, Shadow DOM CSS, and ref
+    let semiChanges = 0;
+    let scrollCalledOnHidden = false;
+    semiCoverInput.scrollIntoView = () => {
+      scrollCalledOnHidden = true;
+    };
+    const trackerCalls: string[] = [];
+    (
+      semiCoverInput as HTMLInputElement & { _valueTracker?: { setValue: (v: string) => void } }
+    )._valueTracker = {
+      setValue(v: string) {
+        trackerCalls.push(v);
+      },
+    };
+    semiCoverInput.addEventListener('change', () => semiChanges++);
+
+    executeL1Action(document, {
+      kind: 'upload',
+      locator: { css: 'input.semi-upload-hidden-input' },
+      uploadedFiles: sampleUploadPayload,
+    });
+    expect(semiChanges).toBe(1);
+    expect(semiCoverInput.files?.length).toBe(1);
+    expect(semiCoverInput.files?.[0]?.name).toBe('cover.png');
+    expect(scrollCalledOnHidden).toBe(false);
+    expect(trackerCalls).toHaveLength(1);
+
+    // Broad selector `.semi-modal input` has `<input type="text">` before `<input type="file">` -> must pick file input!
+    executeL1Action(document, {
+      kind: 'upload',
+      locator: { css: '.semi-modal input' },
+      uploadedFiles: sampleUploadPayload,
+    });
+    expect(semiChanges).toBe(2);
+    expect(trackerCalls).toHaveLength(2);
+
+    // Role locator `{ role: 'fileinput', text: 'image/*' }` prefers open Semi modal over closed modal!
+    executeL1Action(document, {
+      kind: 'upload',
+      locator: { role: 'fileinput', text: 'image/*' },
+      uploadedFiles: sampleUploadPayload,
+    });
+    expect(semiChanges).toBe(3);
+
+    // Ant Design CSS + Element UI checkVisibility-hidden CSS + wrapping <label> text locator + Shadow DOM CSS
+    const antInput = document.getElementById('ant-file-input') as HTMLInputElement;
+    let antChanges = 0;
+    antInput.addEventListener('change', () => antChanges++);
+    executeL1Action(document, {
+      kind: 'upload',
+      locator: { css: '.ant-upload input[type="file"]' },
+      uploadedFiles: sampleUploadPayload,
+    });
+    expect(antChanges).toBe(1);
+    expect(antInput.files?.[0]?.name).toBe('cover.png');
+
+    let elChanges = 0;
+    elFileInput.addEventListener('change', () => elChanges++);
+    executeL1Action(document, {
+      kind: 'upload',
+      locator: { css: 'input.el-upload__input' },
+      uploadedFiles: sampleUploadPayload,
+    });
+    expect(elChanges).toBe(1);
+
+    const labelFileInput = document.getElementById('label-file-input') as HTMLInputElement;
+    let labelChanges = 0;
+    labelFileInput.addEventListener('change', () => labelChanges++);
+    executeL1Action(document, {
+      kind: 'upload',
+      locator: { text: '上传自定义封面' },
+      uploadedFiles: sampleUploadPayload,
+    });
+    expect(labelChanges).toBe(1);
+
+    let shadowChanges = 0;
+    shadowFileInput.addEventListener('change', () => shadowChanges++);
+    executeL1Action(document, {
+      kind: 'upload',
+      locator: { css: 'input.shadow-hidden-file' },
+      uploadedFiles: sampleUploadPayload,
+    });
+    expect(shadowChanges).toBe(1);
+
+    // Stale ref fallback to hidden file input locator
+    const staleHost = document.createElement('input');
+    staleHost.type = 'file';
+    document.body.appendChild(staleHost);
+    const staleSnap = collectDocumentSnapshot(document);
+    const staleRef = staleSnap.items.find((i) => getElementByRef(document, i.ref) === staleHost)!.ref;
+    staleHost.remove();
+    executeL1Action(document, {
+      kind: 'upload',
+      ref: staleRef,
+      locator: { css: 'input.semi-upload-hidden-input' },
+      uploadedFiles: sampleUploadPayload,
+    });
+    expect(semiChanges).toBe(4);
+
+    // 4. Non-upload actions MUST still reject hidden elements, and upload on non-file elements MUST reject in both L1 & L2 prep!
+    expect(() =>
+      executeL1Action(document, {
+        kind: 'click',
+        locator: { css: 'input.semi-upload-hidden-input' },
+      }),
+    ).toThrow(/No visible element matched locator/i);
+    expect(() =>
+      executeL1Action(document, {
+        kind: 'click',
+        locator: { css: '.semi-upload-add' },
+      }),
+    ).toThrow(/No visible element matched locator/i);
+    expect(() =>
+      executeL1Action(document, {
+        kind: 'upload',
+        locator: { css: '.semi-upload-add' },
+        uploadedFiles: sampleUploadPayload,
+      }),
+    ).toThrow(/No file input or visible element matched locator/i);
+    expect(() =>
+      executeL1Action(document, {
+        kind: 'upload',
+        locator: { css: '#confirm-cover' },
+        uploadedFiles: sampleUploadPayload,
+      }),
+    ).toThrow(/must be `<input type="file">`/i);
+
+    // L2 prepare validates file input type and tags/cleans up data-brem-l2-id (even inside Shadow DOM!)
+    await expect(
+      handleContentRequest(document, {
+        type: 'brem:prepare_l2',
+        frameId: 0,
+        args: {
+          kind: 'upload',
+          locator: { css: '#confirm-cover', exact: false, nth: 0 },
+          files: ['/tmp/cover.png'],
+          clearFirst: true,
+          engine: 'l2',
+          diff: false,
+          settleMs: 0,
+          maxWaitMs: 0,
+        },
+      }),
+    ).rejects.toThrow(/must be `<input type="file">`/i);
+
+    const shadowPrep = (await handleContentRequest(document, {
+      type: 'brem:prepare_l2',
+      frameId: 0,
+      args: {
+        kind: 'upload',
+        locator: { css: 'input.shadow-hidden-file', exact: false, nth: 0 },
+        files: ['/tmp/cover.png'],
+        clearFirst: true,
+        engine: 'l2',
+        diff: true,
+        settleMs: 0,
+        maxWaitMs: 0,
+      },
+    })) as { baselineId: string; cssSelector?: string };
+    expect(shadowPrep.cssSelector).toBe(`[data-brem-l2-id="${shadowPrep.baselineId}"]`);
+    expect(shadowFileInput.getAttribute('data-brem-l2-id')).toBe(shadowPrep.baselineId);
+
+    await handleContentRequest(document, {
+      type: 'brem:finish_l2_diff',
+      frameId: 0,
+      baselineId: shadowPrep.baselineId,
+      waitMs: 0,
+    });
+    expect(shadowFileInput.hasAttribute('data-brem-l2-id')).toBe(false);
+
+    // 5. Viewport `[vp]` / `scope="viewport"` resolves via nearest visible ancestor for 0x0 display:none file inputs
+    const origRootRect = document.documentElement.getBoundingClientRect.bind(document.documentElement);
+    document.documentElement.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    semiWrapper.getBoundingClientRect = () =>
+      ({ left: 100, top: 120, right: 300, bottom: 260, width: 200, height: 140, x: 100, y: 120, toJSON: () => ({}) }) as DOMRect;
+    semiCoverInput.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    document.getElementById('ant-file-input')!.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    document.querySelector('.ant-upload-select')!.getBoundingClientRect = () =>
+      ({ left: 100, top: 2400, right: 300, bottom: 2480, width: 200, height: 80, x: 100, y: 2400, toJSON: () => ({}) }) as DOMRect;
+    try {
+      const vpSnap = collectDocumentSnapshot(document, { scope: 'viewport' });
+      expect(vpSnap.items.some((i) => getElementByRef(document, i.ref) === semiCoverInput)).toBe(true);
+      expect(vpSnap.items.some((i) => getElementByRef(document, i.ref) === antInput)).toBe(false);
+    } finally {
+      document.documentElement.getBoundingClientRect = origRootRect;
+    }
+
+    // 6. Auto-Diff surfaces hidden Semi Design cover `<input type="file">` immediately when modal opens!
+    document.getElementById('semi-cover-modal')!.remove();
+    const openBtn = document.getElementById('open-dynamic-modal')!;
+    openBtn.addEventListener('click', () => {
+      const modal = document.createElement('div');
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-modal', 'true');
+      modal.setAttribute('aria-label', '选择封面');
+      modal.innerHTML = `
+        <div class="semi-upload upload-BvM5FF" style="opacity: 0">
+          <input type="file" class="semi-upload-hidden-input" accept="image/*" style="display: none !important" />
+        </div>
+        <button type="button">保存封面</button>
+      `;
+      document.body.appendChild(modal);
+    });
+    const { diff } = await runWithAutoDiff(
+      document,
+      () => executeL1Action(document, { kind: 'click', locator: { css: '#open-dynamic-modal' } }),
+      { settleMs: 20, maxWaitMs: 120 },
+    );
+    expect(diff?.modalsAdded).toContain('选择封面');
+    expect(diff?.addedElements.some((a) => a.role === 'fileinput' && a.name === 'image/*')).toBe(
+      true,
+    );
+    expect(diff?.summary).toContain('fileinput "image/*"');
+  });
+
+  it('deprioritizes closed overlays/inert/modal-obscured roots in CSS & non-CSS upload locators, supports shadow viewport & flow wait/assert, guards L2 tag races, and isolates hidden scan budget', async () => {
+    const sampleUploadPayload = [
+      {
+        name: 'thumb.png',
+        mimeType: 'image/png',
+        base64: Buffer.from('thumb-bytes').toString('base64'),
+        size: 11,
+      },
+    ];
+
+    // 1. Closed Ant/Semi modal wrapper, closed <dialog> (no open attr), modal-obscured aria-hidden root,
+    //    and inert section ALL appear BEFORE the active open Semi Design cover modal in DOM order!
+    document.body.innerHTML = `
+      <div id="app-root" aria-hidden="true">
+        <div class="semi-upload">
+          <input id="bg-aria-hidden-input" type="file" class="semi-upload-hidden-input" accept="image/*" style="display: none !important" />
+        </div>
+      </div>
+      <div class="ant-modal-wrap" style="display: none;">
+        <div role="dialog" aria-modal="true" class="ant-modal">
+          <div class="ant-upload">
+            <input id="closed-ant-modal-input" type="file" class="semi-upload-hidden-input" accept="image/*" style="display: none !important" />
+          </div>
+        </div>
+      </div>
+      <dialog id="closed-native-dialog">
+        <input id="closed-native-dialog-input" type="file" class="semi-upload-hidden-input" accept="image/*" style="display: none !important" />
+      </dialog>
+      <div id="inert-panel" inert>
+        <input id="inert-file-input" type="file" class="semi-upload-hidden-input" accept="image/*" style="display: none !important" />
+      </div>
+      <div id="closed-shadow-dup-modal" role="dialog" aria-modal="true" style="display: none">
+        <input id="closed-light-dup" type="file" class="dup-upload" style="display: none" />
+      </div>
+      <div id="active-shadow-host" style="opacity: 0"></div>
+      <div id="offscreen-shadow-host" style="opacity: 0"></div>
+      <div id="open-semi-modal" class="semi-modal" role="dialog" aria-modal="true" aria-label="封面上传">
+        <div class="semi-upload upload-BvM5FF" style="opacity: 0">
+          <input
+            id="active-semi-cover"
+            type="file"
+            class="semi-upload-hidden-input"
+            accept="image/*"
+            aria-hidden="true"
+            style="display: none !important"
+          />
+          <div class="semi-upload-add">上传封面</div>
+        </div>
+      </div>
+    `;
+
+    const activeShadowHost = document.getElementById('active-shadow-host')!;
+    const activeShadow = activeShadowHost.attachShadow({ mode: 'open' });
+    activeShadow.innerHTML = `<input id="active-shadow-dup" type="file" class="dup-upload" accept="image/png" style="display: none !important" />`;
+    const activeShadowInput = activeShadow.getElementById('active-shadow-dup') as HTMLInputElement;
+
+    const offscreenShadowHost = document.getElementById('offscreen-shadow-host')!;
+    const offscreenShadow = offscreenShadowHost.attachShadow({ mode: 'open' });
+    offscreenShadow.innerHTML = `<input id="offscreen-shadow-file" type="file" accept="image/gif" style="display: none !important" />`;
+    const offscreenShadowInput = offscreenShadow.getElementById(
+      'offscreen-shadow-file',
+    ) as HTMLInputElement;
+
+    const activeSemiCover = document.getElementById('active-semi-cover') as HTMLInputElement;
+    const closedNativeDialog = document.getElementById('closed-native-dialog')!;
+    expect(isElementVisibleFast(closedNativeDialog)).toBe(false);
+    expect(isElementVisibleFast(activeShadowInput)).toBe(false);
+
+    // Snapshot MUST exclude closed Ant modal, closed <dialog>, modal-obscured #app-root, and inert panel,
+    // while keeping active Semi modal cover (even with own aria-hidden="true") and active Shadow input!
+    const snap = collectDocumentSnapshot(document);
+    const snapEls = new Set(snap.items.map((i) => getElementByRef(document, i.ref)));
+    expect(snapEls.has(activeSemiCover)).toBe(true);
+    expect(snapEls.has(activeShadowInput)).toBe(true);
+    expect(snapEls.has(document.getElementById('bg-aria-hidden-input')!)).toBe(false);
+    expect(snapEls.has(document.getElementById('closed-ant-modal-input')!)).toBe(false);
+    expect(snapEls.has(document.getElementById('closed-native-dialog-input')!)).toBe(false);
+    expect(snapEls.has(document.getElementById('inert-file-input')!)).toBe(false);
+    expect(snapEls.has(document.getElementById('closed-light-dup')!)).toBe(false);
+
+    // CSS upload locator MUST pick active open modal input over earlier closed/inert/aria-hidden matches!
+    const trackerValues: Array<{ tracked: string; actual: string }> = [];
+    (
+      activeSemiCover as HTMLInputElement & { _valueTracker?: { setValue: (v: string) => void } }
+    )._valueTracker = {
+      setValue(v: string) {
+        trackerValues.push({ tracked: v, actual: activeSemiCover.value });
+      },
+    };
+    const { diff: uploadDiff } = await runWithAutoDiff(
+      document,
+      () =>
+        executeL1Action(document, {
+          kind: 'upload',
+          locator: { css: 'input.semi-upload-hidden-input' },
+          uploadedFiles: sampleUploadPayload,
+        }),
+      { settleMs: 10, maxWaitMs: 60 },
+    );
+    expect(activeSemiCover.files?.[0]?.name).toBe('thumb.png');
+    expect((document.getElementById('closed-ant-modal-input') as HTMLInputElement).files?.length ?? 0).toBe(0);
+    expect((document.getElementById('bg-aria-hidden-input') as HTMLInputElement).files?.length ?? 0).toBe(0);
+    expect((document.getElementById('closed-native-dialog-input') as HTMLInputElement).files?.length ?? 0).toBe(0);
+    expect((document.getElementById('inert-file-input') as HTMLInputElement).files?.length ?? 0).toBe(0);
+    // React _valueTracker MUST always receive a value strictly different from input.value (even when Happy-DOM keeps input.value === '')!
+    expect(trackerValues).toHaveLength(1);
+    expect(trackerValues[0]!.tracked).not.toBe(trackerValues[0]!.actual);
+    // Auto-Diff surfaces uploaded filename even when Happy-DOM leaves input.value empty!
+    expect(uploadDiff?.changedElements.some((c) => c.change.includes('thumb.png'))).toBe(true);
+
+    // Same-filename re-upload also invalidates _valueTracker with a value strictly different from input.value
+    executeL1Action(document, {
+      kind: 'upload',
+      locator: { role: 'fileinput', text: 'image/*' },
+      uploadedFiles: sampleUploadPayload,
+    });
+    expect(trackerValues).toHaveLength(2);
+    expect(trackerValues[1]!.tracked).not.toBe(trackerValues[1]!.actual);
+
+    // CSS upload locator MUST prefer active open Shadow DOM file input over closed light-DOM modal file input!
+    executeL1Action(document, {
+      kind: 'upload',
+      locator: { css: 'input.dup-upload' },
+      uploadedFiles: sampleUploadPayload,
+    });
+    expect(activeShadowInput.files?.[0]?.name).toBe('thumb.png');
+    expect((document.getElementById('closed-light-dup') as HTMLInputElement).files?.length ?? 0).toBe(0);
+
+    // 2. Viewport check for direct-child 0x0 Shadow DOM file inputs pierces ShadowRoot -> host!
+    const origRootRect = document.documentElement.getBoundingClientRect.bind(document.documentElement);
+    document.documentElement.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    activeShadowInput.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    activeShadowHost.getBoundingClientRect = () =>
+      ({ left: 80, top: 100, right: 280, bottom: 220, width: 200, height: 120, x: 80, y: 100, toJSON: () => ({}) }) as DOMRect;
+    offscreenShadowInput.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    offscreenShadowHost.getBoundingClientRect = () =>
+      ({ left: 80, top: 2600, right: 280, bottom: 2720, width: 200, height: 120, x: 80, y: 2600, toJSON: () => ({}) }) as DOMRect;
+    try {
+      const vpSnap = collectDocumentSnapshot(document, { scope: 'viewport' });
+      const vpEls = new Set(vpSnap.items.map((i) => getElementByRef(document, i.ref)));
+      expect(vpEls.has(activeShadowInput)).toBe(true);
+      expect(vpEls.has(offscreenShadowInput)).toBe(false);
+    } finally {
+      document.documentElement.getBoundingClientRect = origRootRect;
+    }
+
+    // 3. Consecutive L2 prepare/finish on the SAME file input must NOT let stale finish wipe newer data-brem-l2-id!
+    const prep1 = (await handleContentRequest(document, {
+      type: 'brem:prepare_l2',
+      frameId: 0,
+      args: {
+        kind: 'upload',
+        locator: { css: 'input.semi-upload-hidden-input', exact: false, nth: 0 },
+        files: ['/tmp/a.png'],
+        clearFirst: true,
+        engine: 'l2',
+        diff: false,
+        settleMs: 0,
+        maxWaitMs: 0,
+      },
+    })) as { baselineId: string };
+    const prep2 = (await handleContentRequest(document, {
+      type: 'brem:prepare_l2',
+      frameId: 0,
+      args: {
+        kind: 'upload',
+        locator: { css: 'input.semi-upload-hidden-input', exact: false, nth: 0 },
+        files: ['/tmp/b.png'],
+        clearFirst: true,
+        engine: 'l2',
+        diff: false,
+        settleMs: 0,
+        maxWaitMs: 0,
+      },
+    })) as { baselineId: string };
+    expect(activeSemiCover.getAttribute('data-brem-l2-id')).toBe(prep2.baselineId);
+    // Stale finish for prep1 MUST NOT strip prep2's active attribute!
+    await handleContentRequest(document, {
+      type: 'brem:finish_l2_diff',
+      frameId: 0,
+      baselineId: prep1.baselineId,
+      waitMs: 0,
+    });
+    expect(activeSemiCover.getAttribute('data-brem-l2-id')).toBe(prep2.baselineId);
+    await handleContentRequest(document, {
+      type: 'brem:finish_l2_diff',
+      frameId: 0,
+      baselineId: prep2.baselineId,
+      waitMs: 0,
+    });
+    expect(activeSemiCover.hasAttribute('data-brem-l2-id')).toBe(false);
+
+    // 4. `brem:wait` & `brem:assert` accept active hidden `<input type="file">`, reject closed-modal file inputs & hidden non-file elements!
+    await expect(
+      handleContentRequest(document, {
+        type: 'brem:assert',
+        frameId: 0,
+        selector: 'input.semi-upload-hidden-input',
+      }),
+    ).resolves.toMatchObject({ ok: true });
+    await expect(
+      handleContentRequest(document, {
+        type: 'brem:assert',
+        frameId: 0,
+        role: 'fileinput',
+        text: 'image/*',
+      }),
+    ).resolves.toMatchObject({ ok: true });
+    await expect(
+      handleContentRequest(document, {
+        type: 'brem:assert',
+        frameId: 0,
+        selector: '#closed-ant-modal-input',
+      }),
+    ).rejects.toThrow(/Assertion failed/i);
+    await expect(
+      handleContentRequest(document, {
+        type: 'brem:assert',
+        frameId: 0,
+        selector: '.semi-upload-add',
+      }),
+    ).rejects.toThrow(/Assertion failed/i);
+
+    // Removing the open modal (and clearing aria-hidden on #app-root as real modal libraries do)
+    // satisfies `wait(state: 'hidden')` on `#open-semi-modal input.semi-upload-hidden-input`
+    // and on `role: 'fileinput', text: 'image/*'` (after scoping bg root to video/*),
+    // even while the closed Ant modal, closed <dialog>, and inert panel remain in DOM!
+    document.getElementById('bg-aria-hidden-input')!.setAttribute('accept', 'video/*');
+    document.getElementById('app-root')!.removeAttribute('aria-hidden');
+    const waitHiddenPromise = handleContentRequest(document, {
+      type: 'brem:wait',
+      frameId: 0,
+      role: 'fileinput',
+      text: 'image/*',
+      state: 'hidden',
+      timeoutMs: 1000,
+    });
+    const waitHiddenCssPromise = handleContentRequest(document, {
+      type: 'brem:wait',
+      frameId: 0,
+      selector: '#open-semi-modal input.semi-upload-hidden-input',
+      state: 'hidden',
+      timeoutMs: 1000,
+    });
+    setTimeout(() => {
+      document.getElementById('open-semi-modal')?.remove();
+    }, 20);
+    await expect(waitHiddenPromise).resolves.toMatchObject({ ok: true });
+    await expect(waitHiddenCssPromise).resolves.toMatchObject({ ok: true });
+
+    // 5. Huge hidden non-ARIA subtree before `<main>` MUST NOT starve visible `<main>` scan budget!
+    const filler = Array.from({ length: 4200 }, (_, i) => `<span>h${i}</span>`).join('');
+    document.body.innerHTML = `
+      <div id="huge-hidden" style="display: none">${filler}</div>
+      <main>
+        <button id="after-huge-hidden" type="button">Visible Submit</button>
+      </main>
+    `;
+    const budgetSnap = collectDocumentSnapshot(document);
+    expect(budgetSnap.result.truncated).toBe(false);
+    expect(budgetSnap.items.some((i) => i.name === 'Visible Submit')).toBe(true);
   });
 
   it('sets navigationExpected on executeL1Action only for non-prevented same-tab navigations', async () => {

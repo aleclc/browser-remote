@@ -80,6 +80,8 @@ export interface HubServerOptions {
   socketPath?: string;
   commandTimeoutMs?: number;
   uploadAllowedRoots?: string[];
+  uploadMaxInlineBytes?: number;
+  uploadMaxTotalInlineBytes?: number;
   onLog?: (level: 'info' | 'warn' | 'error', msg: string) => void;
 }
 
@@ -425,52 +427,92 @@ export function createHubServer(options: HubServerOptions = {}): HubServerInstan
       hubHomeDir: homeDir,
       allowedRoots: options.uploadAllowedRoots,
     };
-    const inlineLimitMb = Math.round(MAX_INLINE_UPLOAD_BYTES / (1024 * 1024));
+    const maxInlineBytes = options.uploadMaxInlineBytes ?? MAX_INLINE_UPLOAD_BYTES;
+    const maxTotalInlineBytes = options.uploadMaxTotalInlineBytes ?? MAX_TOTAL_INLINE_UPLOAD_BYTES;
+    const inlineLimitLabel =
+      maxInlineBytes >= 1024 * 1024
+        ? `${Math.round(maxInlineBytes / (1024 * 1024))} MB`
+        : `${maxInlineBytes} bytes`;
+
+    const prepareUploadArgs = (
+      targetArgs: Record<string, unknown>,
+      remainingTotalInlineBytes: number,
+    ): { bytes: number; optional: boolean } => {
+      const engine = (targetArgs.engine as 'auto' | 'l1' | 'l2' | undefined) ?? 'auto';
+      const strictL2 = engine === 'l2';
+      const autoPreferL2 = engine === 'auto' && conn.cdpAvailable;
+
+      const { resolvedPaths, uploadedFiles } = loadLocalFilesForUpload(
+        targetArgs.files as string[],
+        {
+          ...uploadLoaderOptions,
+          includeInlineBytes: !strictL2,
+          allowSkipInlineOnLimit: autoPreferL2,
+          maxInlineBytesPerFile: maxInlineBytes,
+          maxTotalInlineBytes: remainingTotalInlineBytes,
+        },
+      );
+
+      const hasCompleteInlinePayload =
+        !strictL2 && uploadedFiles.length === resolvedPaths.length;
+
+      if (!strictL2 && !autoPreferL2 && !hasCompleteInlinePayload) {
+        throw new Error(
+          engine === 'l1'
+            ? `Upload file exceeds L1 inline limit (${inlineLimitLabel}). Retry with engine: "auto" or "l2" (with L2 CDP enabled) for large files.`
+            : `Upload file exceeds L1 inline limit (${inlineLimitLabel}) and L2 CDP is disabled on this browser profile. Enable L2 CDP in BrowserRemote panel for large files.`,
+        );
+      }
+
+      targetArgs.files = resolvedPaths;
+      if (hasCompleteInlinePayload) {
+        targetArgs.uploadedFiles = uploadedFiles;
+        const stepBytes = uploadedFiles.reduce((sum, f) => sum + f.size, 0);
+        return { bytes: stepBytes, optional: autoPreferL2 };
+      }
+      return { bytes: 0, optional: autoPreferL2 };
+    };
+
     if (toolName === 'act') {
       delete parsedArgs.uploadedFiles;
       if (parsedArgs.kind === 'upload') {
-        const useL2 = parsedArgs.engine === 'l2';
-        const { resolvedPaths, uploadedFiles } = loadLocalFilesForUpload(
-          parsedArgs.files as string[],
-          {
-            ...uploadLoaderOptions,
-            includeInlineBytes: !useL2,
-          },
-        );
-        if (!useL2 && uploadedFiles.length !== resolvedPaths.length) {
-          throw new Error(
-            `Upload file exceeds L1 inline limit (${inlineLimitMb} MB). Retry with engine: "l2" for large files.`,
-          );
-        }
-        parsedArgs.files = resolvedPaths;
-        if (!useL2) {
-          parsedArgs.uploadedFiles = uploadedFiles;
-        }
+        prepareUploadArgs(parsedArgs, maxTotalInlineBytes);
       }
     } else if (toolName === 'flow' && Array.isArray(parsedArgs.steps)) {
-      let remainingFlowInlineBytes = MAX_TOTAL_INLINE_UPLOAD_BYTES;
+      let requiredInlineBytes = 0;
+      let optionalInlineBytes = 0;
+      const optionalHydratedSteps: Array<{ step: Record<string, unknown>; bytes: number }> = [];
+
       for (const rawStep of parsedArgs.steps as Array<Record<string, unknown>>) {
         delete rawStep.uploadedFiles;
         if (rawStep.op === 'act' && rawStep.kind === 'upload') {
-          const useL2 = rawStep.engine === 'l2';
-          const { resolvedPaths, uploadedFiles } = loadLocalFilesForUpload(
-            rawStep.files as string[],
-            {
-              ...uploadLoaderOptions,
-              includeInlineBytes: !useL2,
-              maxTotalInlineBytes: remainingFlowInlineBytes,
-            },
-          );
-          if (!useL2 && uploadedFiles.length !== resolvedPaths.length) {
-            throw new Error(
-              `Upload file exceeds L1 inline limit (${inlineLimitMb} MB). Retry with engine: "l2" for large files.`,
-            );
-          }
-          rawStep.files = resolvedPaths;
-          if (!useL2) {
-            rawStep.uploadedFiles = uploadedFiles;
-            const stepBytes = uploadedFiles.reduce((sum, f) => sum + f.size, 0);
-            remainingFlowInlineBytes = Math.max(0, remainingFlowInlineBytes - stepBytes);
+          const stepEngine = (rawStep.engine as 'auto' | 'l1' | 'l2' | undefined) ?? 'auto';
+          const isOptionalFallback = stepEngine === 'auto' && conn.cdpAvailable;
+          // Required L1 steps must never be starved by earlier optional auto+L2 fallback payloads:
+          // evaluate required steps against remaining required budget, then evict optional payloads
+          // (largest first) if combined wire bytes would exceed maxTotalInlineBytes.
+          const stepBudget = isOptionalFallback
+            ? Math.max(0, maxTotalInlineBytes - requiredInlineBytes - optionalInlineBytes)
+            : Math.max(0, maxTotalInlineBytes - requiredInlineBytes);
+          const { bytes, optional } = prepareUploadArgs(rawStep, stepBudget);
+          if (rawStep.uploadedFiles) {
+            if (optional) {
+              optionalInlineBytes += bytes;
+              optionalHydratedSteps.push({ step: rawStep, bytes });
+            } else {
+              requiredInlineBytes += bytes;
+              if (requiredInlineBytes + optionalInlineBytes > maxTotalInlineBytes) {
+                optionalHydratedSteps.sort((a, b) => b.bytes - a.bytes);
+                while (
+                  optionalHydratedSteps.length > 0 &&
+                  requiredInlineBytes + optionalInlineBytes > maxTotalInlineBytes
+                ) {
+                  const evicted = optionalHydratedSteps.shift()!;
+                  delete evicted.step.uploadedFiles;
+                  optionalInlineBytes = Math.max(0, optionalInlineBytes - evicted.bytes);
+                }
+              }
+            }
           }
         }
       }
