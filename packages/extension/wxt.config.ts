@@ -4,6 +4,9 @@ export default defineConfig({
   outDir: 'dist',
   manifestVersion: 3,
   extensionApi: 'chrome',
+  zip: {
+    artifactTemplate: 'browser-remote-{{version}}-{{browser}}.zip',
+  },
   manifest: {
     name: 'BrowserRemote',
     description:

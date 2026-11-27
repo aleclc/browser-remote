@@ -29,14 +29,14 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "corepack pnpm --filter @browser-remote/protocol build && corepack pnpm --filter @browser-remote/hub build && corepack pnpm --filter @browser-remote/cli build && corepack pnpm --filter @browser-remote/extension build",
-    "build:packages": "corepack pnpm --filter @browser-remote/protocol build && corepack pnpm --filter @browser-remote/hub build && corepack pnpm --filter @browser-remote/cli build",
-    "build:ext": "corepack pnpm --filter @browser-remote/extension build",
-    "zip:ext": "corepack pnpm --filter @browser-remote/extension zip",
+    "build": "node scripts/run-pnpm.mjs -r build",
+    "build:packages": "node scripts/run-pnpm.mjs --filter @browser-remote/cli... build",
+    "build:ext": "node scripts/run-pnpm.mjs --filter @browser-remote/extension build",
+    "zip:ext": "node scripts/run-pnpm.mjs --filter @browser-remote/extension zip",
     "icons": "node scripts/generate-icons.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "corepack pnpm --filter @browser-remote/protocol build && corepack pnpm -r typecheck"
+    "typecheck": "node scripts/run-pnpm.mjs --filter @browser-remote/hub... build && node scripts/run-pnpm.mjs -r typecheck"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

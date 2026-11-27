@@ -16,13 +16,16 @@ Designed from the ground up to eliminate multi-round LLM overhead, persistent ye
 ## 1. Build & Load Chrome Extension
 
 ```bash
-# Install dependencies & build all packages + Chrome MV3 extension
-corepack pnpm install
-corepack pnpm run build
-corepack pnpm run zip:ext
+# Install dependencies (works with either `pnpm` or `corepack pnpm`)
+pnpm install
 
-# Run test suite
-corepack pnpm test
+# Typecheck & build all packages + Chrome MV3 extension
+pnpm run typecheck
+pnpm run build
+pnpm run zip:ext
+
+# Run test suite (requires built artifacts from `pnpm run build`)
+pnpm test
 ```
 
 ### Load in Chrome / Edge / Brave / Arc
@@ -151,7 +154,8 @@ packages/
 docs/
 └── DESIGN.md    # Architecture design & performance breakdown
 scripts/
-└── generate-icons.mjs
+├── generate-icons.mjs
+└── run-pnpm.mjs # Portable pnpm / corepack wrapper for workspace scripts
 tests/           # Unit, security, and end-to-end integration tests
 ```
 

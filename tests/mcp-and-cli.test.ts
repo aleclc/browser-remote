@@ -176,7 +176,34 @@ describe('MCP Stdio Server (`brem mcp`) & CLI Diagnostics (`brem doctor`)', () =
 
     const rl = createInterface({ input: proc.stdout });
     const responses = new Map<number, Record<string, unknown>>();
-    const waiters = new Map<number, (val: Record<string, unknown>) => void>();
+    const waiters = new Map<
+      number,
+      { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void }
+    >();
+    let stderrBuf = '';
+    let exitError: Error | null = null;
+    let shuttingDown = false;
+
+    proc.stderr.on('data', (chunk) => {
+      stderrBuf += String(chunk);
+    });
+    const failPending = (err: Error) => {
+      if (!exitError) exitError = err;
+      for (const [, waiter] of waiters) {
+        waiter.reject(err);
+      }
+      waiters.clear();
+    };
+    proc.once('error', (err) => failPending(err));
+    proc.once('exit', (code, signal) => {
+      if (!shuttingDown) {
+        failPending(
+          new Error(
+            `MCP child process exited prematurely (code=${code}, signal=${signal}): ${stderrBuf.trim() || 'no stderr'}`,
+          ),
+        );
+      }
+    });
 
     rl.on('line', (line) => {
       const msg = JSON.parse(line) as { id?: number } & Record<string, unknown>;
@@ -184,7 +211,7 @@ describe('MCP Stdio Server (`brem mcp`) & CLI Diagnostics (`brem doctor`)', () =
         const w = waiters.get(msg.id);
         if (w) {
           waiters.delete(msg.id);
-          w(msg);
+          w.resolve(msg);
         } else {
           responses.set(msg.id, msg);
         }
@@ -192,14 +219,18 @@ describe('MCP Stdio Server (`brem mcp`) & CLI Diagnostics (`brem doctor`)', () =
     });
 
     const callRpc = (id: number, method: string, params?: Record<string, unknown>) => {
-      const p = new Promise<Record<string, unknown>>((resolve) => {
+      const p = new Promise<Record<string, unknown>>((resolve, reject) => {
         if (responses.has(id)) {
           const cached = responses.get(id)!;
           responses.delete(id);
           resolve(cached);
           return;
         }
-        waiters.set(id, resolve);
+        if (exitError) {
+          reject(exitError);
+          return;
+        }
+        waiters.set(id, { resolve, reject });
       });
       proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
       return p;
@@ -243,6 +274,7 @@ describe('MCP Stdio Server (`brem mcp`) & CLI Diagnostics (`brem doctor`)', () =
       expect(blockedUploadCall.result.isError).toBe(true);
       expect(blockedUploadCall.result.content[0]?.text).toMatch(/Upload blocked.*hidden dot-prefixed/i);
     } finally {
+      shuttingDown = true;
       proc.stdin.end();
       proc.kill();
     }
